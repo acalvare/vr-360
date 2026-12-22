@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -9,11 +11,38 @@ from typing import Any
 import numpy as np
 import torch
 
-from vr360.io.images import encode_tb_jpeg, get_turbojpeg
+from vr360.io.images import TJSAMP_444, encode_tb_jpeg, get_turbojpeg
 from vr360.ldi.builder import TwoLayerLDI
 
 
-def ldi_cache_dir(cache_root: Path, model_name: str, photo_stem: str) -> Path:
+def compute_ldi_cache_tag(
+    width: int,
+    height: int,
+    *,
+    matte: bool = True,
+    configs: dict[str, Any] | None = None,
+) -> str:
+    """Build a collision-free cache tag isolating resolution, matting toggle, and config hash."""
+    base = f"{width}x{height}_matte{int(matte)}"
+    if not configs:
+        return base
+    serial = {
+        k: (dataclasses.asdict(v) if dataclasses.is_dataclass(v) else v)
+        for k, v in configs.items()
+    }
+    digest = hashlib.sha256(json.dumps(serial, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
+    return f"{base}_{digest}"
+
+
+def ldi_cache_dir(
+    cache_root: Path,
+    model_name: str,
+    photo_stem: str,
+    *,
+    cache_tag: str | None = None,
+) -> Path:
+    if cache_tag:
+        return cache_root / "ldi" / model_name / f"{photo_stem}_{cache_tag}"
     return cache_root / "ldi" / model_name / photo_stem
 
 
@@ -23,29 +52,29 @@ def save_ldi_cache(
     photo_stem: str,
     ldi: TwoLayerLDI,
     *,
+    cache_tag: str | None = None,
     extra_meta: dict[str, Any] | None = None,
 ) -> Path:
-    """Save 2-layer LDI compactly (float16 log-depths, uint8 masks/alpha, Q95 JPEG Layer-1 BG)."""
-    out_dir = ldi_cache_dir(cache_root, model_name, photo_stem)
+    """Save 2-layer LDI compactly (float16 log-depths, uint8 masks/alpha, Q96 4:4:4 FG / BG JPEGs)."""
+    out_dir = ldi_cache_dir(cache_root, model_name, photo_stem, cache_tag=cache_tag)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save Layer 1 inpainted background RGB as fast baseline Q96 JPEG (~5 MB vs 96 MB uncompressed)
+    # Save Layer 1 BG and Layer 0 FG with 4:4:4 chroma subsampling so hair/edge chroma stays crisp
     bg_u8 = (
         ldi.bg_rgb.detach().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy()
     )
-    encode_tb_jpeg(bg_u8, out_dir / "bg_rgb.jpg", quality=96)
+    encode_tb_jpeg(bg_u8, out_dir / "bg_rgb.jpg", quality=96, subsample=TJSAMP_444)
 
-    # Save Layer 0 foreground decontaminated RGB as Q96 JPEG
     fg_u8 = (
         ldi.fg_rgb.detach().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy()
     )
-    encode_tb_jpeg(fg_u8, out_dir / "fg_rgb.jpg", quality=96)
+    encode_tb_jpeg(fg_u8, out_dir / "fg_rgb.jpg", quality=96, subsample=TJSAMP_444)
 
-    # Save depths as float16 log-distance + masks + alpha in compressed npz
     def _to_log_f16(d: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
         d_cpu = d.detach().to(torch.float32).cpu()
-        is_inf = torch.isinf(d_cpu)
-        fin = torch.where(is_inf, torch.full_like(d_cpu, 100.0), d_cpu.clamp(1e-3, 1e4))
+        is_inf = torch.isinf(d_cpu) | torch.isnan(d_cpu)
+        d_clean = torch.nan_to_num(d_cpu, nan=100.0, posinf=100.0, neginf=1e-3).clamp(1e-3, 1e4)
+        fin = torch.where(is_inf, torch.full_like(d_clean, 100.0), d_clean)
         return torch.log(fin).to(torch.float16).numpy(), is_inf.to(torch.uint8).numpy()
 
     fg_log, fg_inf = _to_log_f16(ldi.fg_radial_m)
@@ -66,6 +95,7 @@ def save_ldi_cache(
     meta = {
         "photo_stem": photo_stem,
         "model_name": model_name,
+        "cache_tag": cache_tag,
         "shape": list(ldi.fg_radial_m.shape),
         "max_band_px": ldi.max_band_px,
     }
@@ -80,10 +110,11 @@ def load_ldi_cache(
     model_name: str,
     photo_stem: str,
     *,
+    cache_tag: str | None = None,
     device: torch.device | str = "cuda",
 ) -> TwoLayerLDI | None:
     """Load a cached TwoLayerLDI directly onto `device` for instant re-rendering."""
-    out_dir = ldi_cache_dir(cache_root, model_name, photo_stem)
+    out_dir = ldi_cache_dir(cache_root, model_name, photo_stem, cache_tag=cache_tag)
     if not (out_dir / "layers.npz").exists() or not (out_dir / "bg_rgb.jpg").exists():
         return None
 
@@ -94,8 +125,8 @@ def load_ldi_cache(
 
     fg_u8 = tj.decode((out_dir / "fg_rgb.jpg").read_bytes(), pixel_format=TJPF_RGB)
     bg_u8 = tj.decode((out_dir / "bg_rgb.jpg").read_bytes(), pixel_format=TJPF_RGB)
-    fg_rgb = torch.from_numpy(np.array(fg_u8, copy=True)).to(device=device, dtype=torch.float32).permute(2, 0, 1).div_(255.0)
-    bg_rgb = torch.from_numpy(np.array(bg_u8, copy=True)).to(device=device, dtype=torch.float32).permute(2, 0, 1).div_(255.0)
+    fg_rgb = torch.from_numpy(np.ascontiguousarray(fg_u8)).to(device=device, dtype=torch.float32).permute(2, 0, 1).div_(255.0)
+    bg_rgb = torch.from_numpy(np.ascontiguousarray(bg_u8)).to(device=device, dtype=torch.float32).permute(2, 0, 1).div_(255.0)
 
     with np.load(out_dir / "layers.npz") as z:
         fg_d = torch.exp(torch.from_numpy(z["fg_log_f16"]).to(device=device, dtype=torch.float32))

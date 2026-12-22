@@ -49,9 +49,9 @@ def compute_auto_delta_max_rad(
     phi: torch.Tensor,
     config: ComfortConfig | None = None,
 ) -> tuple[float, dict[str, Any]]:
-    """Derive automatic per-photo Delta_max from the 1st-2nd percentile near distance.
+    """Derive automatic per-photo Delta_max from the spherical-area cos(phi)-weighted 98.5th
+    percentile of raw guarded angular shift across |phi| < pole_fade_end_deg (including sky=0).
 
-    Excludes the nadir/polar caps (|phi| >= pole_fade_end_deg) and sky/infinity pixels.
     Strictly caps at `config.max_shift_deg` (Quest 3 VAC ceiling, ~0.965 m equivalent)
     and never applies hyperstereo boost.
     """
@@ -62,14 +62,16 @@ def compute_auto_delta_max_rad(
 
     valid_rows = torch.abs(phi_1d) < math.radians(cfg.pole_fade_end_deg)
     d_band = d[valid_rows]
-    # Subsample deterministically for fast quantile on 8K grids
+    phi_band = phi_1d[valid_rows]
+
+    # Subsample deterministically for fast weighted percentile on 8K/12K grids
     d_sub = d_band[::4, ::4]
-    finite = torch.isfinite(d_sub) & (d_sub > 0.25) & (d_sub < cfg.far_infinity_m)
+    phi_sub = phi_band[::4]
 
     delta_k_rad = math.radians(cfg.knee_start_deg)
     delta_ceil_rad = math.radians(cfg.max_shift_deg)
 
-    if int(finite.sum().item()) < 64:
+    if d_sub.numel() < 64:
         return delta_ceil_rad, {
             "near_percentile_m": float("inf"),
             "raw_near_deg": 0.0,
@@ -77,18 +79,34 @@ def compute_auto_delta_max_rad(
             "knee_start_deg": cfg.knee_start_deg,
         }
 
-    q = max(0.005, min(0.05, cfg.auto_near_percentile / 100.0))
-    d_near = float(torch.quantile(d_sub[finite], q).item())
-    sin_near = min((0.5 * cfg.ipd_m) / max(d_near, 1e-4), cfg.rho_guard_ratio)
-    raw_near_rad = math.asin(sin_near)
+    # Compute raw guarded angular shift delta(d, phi) across ALL pixels in |phi| < 75° (sky -> 0.0)
+    raw_delta = comfort_angular_shift(
+        d_sub,
+        phi_sub,
+        config=cfg,
+        apply_soft_knee=False,
+        auto_delta_max=False,
+        apply_far_taper=True,
+    )
+    # Spherical-area solid-angle weight proportional to cos(phi)
+    w_sphere = torch.cos(phi_sub).clamp_min(1e-4)[:, None].expand_as(raw_delta).reshape(-1)
+    vals = raw_delta.reshape(-1)
 
-    # Cap at Quest 3 VAC comfort ceiling; keep a smooth headroom margin above delta_k
-    # so the C1 tanh knee always has well-conditioned span, never exceeding delta_ceil_rad.
+    q_hi = 1.0 - max(0.005, min(0.05, cfg.auto_near_percentile / 100.0))
+    order = torch.argsort(vals)
+    v_sorted = vals[order]
+    w_sorted = w_sphere[order]
+    cdf = torch.cumsum(w_sorted, dim=0)
+    total_w = float(cdf[-1].item())
+    idx = int(torch.searchsorted(cdf, q_hi * total_w).clamp(0, v_sorted.numel() - 1).item())
+    raw_near_rad = float(v_sorted[idx].item())
+    d_near = (0.5 * cfg.ipd_m) / max(math.sin(raw_near_rad), 1e-6) if raw_near_rad > 1e-6 else float("inf")
+
     min_span_rad = math.radians(0.25)
     auto_max_rad = min(delta_ceil_rad, max(delta_k_rad + min_span_rad, raw_near_rad * 1.10))
 
     info = {
-        "near_percentile_m": round(d_near, 3),
+        "near_percentile_m": round(d_near, 3) if math.isfinite(d_near) else float("inf"),
         "raw_near_deg": round(math.degrees(raw_near_rad), 3),
         "auto_delta_max_deg": round(math.degrees(auto_max_rad), 3),
         "knee_start_deg": round(cfg.knee_start_deg, 3),

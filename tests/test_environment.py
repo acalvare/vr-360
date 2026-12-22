@@ -44,7 +44,8 @@ def test_turbojpeg_baseline_encode_and_non_2to1_rejected(tmp_path: Path) -> None
 
 
 def test_exiftool_strips_gpano_and_respects_strip_gps(tmp_path: Path) -> None:
-    sample_inputs = sorted(Path("/home/alexc/Workspace/vr360/input").glob("*.jpg"))
+    repo_root = Path(__file__).resolve().parents[1]
+    sample_inputs = sorted((repo_root / "input").glob("*.jpg"))
     if not sample_inputs:
         pytest.skip("No sample X6 input JPGs available")
     src = sample_inputs[0]

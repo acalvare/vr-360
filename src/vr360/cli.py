@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 import click
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from vr360.calibration.chart import CALIBRATION_VARIANTS, generate_calibration_panoramas
 from vr360.config import (
@@ -23,24 +25,57 @@ from vr360.config import (
     ScaleConfig,
     SnappingConfig,
 )
-from vr360.depth.cache import load_depth_cache, save_depth_cache
+from vr360.depth.cache import (
+    compute_depth_cache_key,
+    depth_cache_paths,
+    load_depth_cache,
+    save_depth_cache,
+)
 from vr360.depth.matting import ViTMatteRefiner
 from vr360.depth.scale import calibrate_metric_depth
 from vr360.depth.snapping import snap_depth_edges
-from vr360.geometry.spherical import erp_angles
+from vr360.geometry.spherical import erp_angles, rotate_erp_horizon
 from vr360.io.diagnostics import (
     render_bakeoff_comparison,
     render_contact_sheet,
     render_gallery_overview,
 )
 from vr360.io.images import decode_erp_jpeg, encode_tb_jpeg, get_turbojpeg, stack_top_bottom
-from vr360.io.metadata import ExifToolSession, copy_allowlisted_metadata, find_exiftool
+from vr360.io.metadata import ExifToolSession, copy_allowlisted_metadata, find_exiftool, read_metadata
 from vr360.ldi.builder import build_source_ldi
-from vr360.ldi.cache import save_ldi_cache
+from vr360.ldi.cache import compute_ldi_cache_tag, save_ldi_cache
 from vr360.ldi.inpaint import inpaint_ldi_background
 from vr360.ldi.lama import BigLaMaInpainter
 from vr360.stereo.comfort import comfort_angular_shift, compute_auto_comfort_shift
 from vr360.stereo.renderer import render_ods_1d, render_ods_ldi
+
+
+def _resolve_horizon_pose(
+    jpg_path: Path,
+    *,
+    et: ExifToolSession,
+    roll_override_deg: float | None = None,
+    pitch_override_deg: float | None = None,
+) -> tuple[float, float]:
+    """Read XMP-GPano pose roll/pitch (degrees) before stripping, applying explicit CLI overrides."""
+    roll_deg = roll_override_deg
+    pitch_deg = pitch_override_deg
+    if roll_deg is None or pitch_deg is None:
+        meta = read_metadata(jpg_path, session=et)
+        if roll_deg is None:
+            raw_r = meta.get("XMP-GPano:PoseRollDegrees", 0.0)
+            roll_deg = float(raw_r) if raw_r is not None else 0.0
+        if pitch_deg is None:
+            raw_p = meta.get("XMP-GPano:PosePitchDegrees", 0.0)
+            pitch_deg = float(raw_p) if raw_p is not None else 0.0
+    return float(roll_deg or 0.0), float(pitch_deg or 0.0)
+
+
+def _maybe_level_erp(rgb: torch.Tensor, roll_deg: float, pitch_deg: float) -> torch.Tensor:
+    """Apply spherical horizon leveling when pose roll/pitch exceeds 0.1 degrees."""
+    if abs(roll_deg) < 0.1 and abs(pitch_deg) < 0.1:
+        return rgb
+    return rotate_erp_horizon(rgb, roll_rad=math.radians(roll_deg), pitch_rad=math.radians(pitch_deg))
 
 
 def _list_input_jpgs(input_dir: Path) -> list[Path]:
@@ -329,7 +364,8 @@ def _run_m1_m3_for_photo(
     depth_time_s: float,
     decode_time_s: float,
     matting_refiner: ViTMatteRefiner | None = None,
-    save_cache: bool = True,
+    save_cache: bool = False,
+    preserve_original_icc: bool = False,
 ) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]:
     """Execute M1 (calibration + snapping + ViTMatte) + M3 (LDI + LaMa + grain + render + encode)."""
     device = src_rgb.device
@@ -441,6 +477,7 @@ def _run_m1_m3_for_photo(
         strip_gps=io_cfg.strip_gps,
         output_width=io_cfg.work_width,
         output_height=io_cfg.work_height * 2,
+        preserve_original_icc=preserve_original_icc,
         session=et,
     )
     t_encode = time.perf_counter() - t0
@@ -458,11 +495,18 @@ def _run_m1_m3_for_photo(
     )
 
     if save_cache:
+        ldi_tag = compute_ldi_cache_tag(
+            io_cfg.work_width,
+            io_cfg.work_height,
+            matte=bool(matte_stats.get("enabled", False)),
+            configs={"scale": scale_cfg, "snap": snap_cfg, "ldi": ldi_cfg},
+        )
         save_ldi_cache(
             cache_dir,
             model_name,
             stem,
             ldi,
+            cache_tag=ldi_tag,
             extra_meta={
                 "scale_telemetry": cal.telemetry,
                 "comfort": comfort_info,
@@ -543,7 +587,9 @@ def _run_m1_m3_for_photo(
 @click.option("--strip-gps", is_flag=True, default=False)
 @click.option("--force-depth", is_flag=True, default=False, help="Ignore cached depth and re-run depth model.")
 @click.option("--matte/--no-matte", default=True, show_default=True, help="Run ViTMatte hair/edge alpha matting.")
-@click.option("--save-ldi-cache/--no-ldi-cache", default=True, show_default=True, help="Save compact 2-layer LDI cache.")
+@click.option("--save-ldi-cache/--no-ldi-cache", default=False, show_default=True, help="Save compact 2-layer LDI cache.")
+@click.option("--roll-deg", type=float, default=None, help="Optional horizon roll override in degrees (default: auto from GPano).")
+@click.option("--pitch-deg", type=float, default=None, help="Optional horizon pitch override in degrees (default: auto from GPano).")
 @click.option("--photo", type=str, default="", help="Optional substring filter to process specific photo(s).")
 @click.option("--limit", type=int, default=0)
 def convert(
@@ -558,6 +604,8 @@ def convert(
     force_depth: bool,
     matte: bool,
     save_ldi_cache: bool,
+    roll_deg: float | None,
+    pitch_deg: float | None,
     photo: str,
     limit: int,
 ) -> None:
@@ -578,35 +626,80 @@ def convert(
     matte_cfg = MattingConfig(enabled=matte)
     ldi_cfg = LDIConfig()
     io_cfg = IOConfig(work_width=width, work_height=height, jpeg_quality=quality, strip_gps=strip_gps)
+    depth_cfg: Any = BaselineDepthConfig() if model == "da2" else MoGe2Config()
+
+    # Resolve per-photo horizon pose & config-hashed depth cache keys
+    poses: dict[str, tuple[float, float]] = {}
+    depth_keys: dict[str, str] = {}
+    moge_keys: dict[str, str] = {}
+    moge_cfg_ref = MoGe2Config()
+    with ExifToolSession() as et_pose:
+        for p in jpgs:
+            r_deg, p_deg = _resolve_horizon_pose(
+                p, et=et_pose, roll_override_deg=roll_deg, pitch_override_deg=pitch_deg
+            )
+            poses[p.stem] = (r_deg, p_deg)
+            pose_extra = {"roll": round(r_deg, 2), "pitch": round(p_deg, 2)}
+            depth_keys[p.stem] = compute_depth_cache_key(depth_cfg, p, extra=pose_extra)
+            moge_keys[p.stem] = compute_depth_cache_key(moge_cfg_ref, p, extra=pose_extra)
 
     # Stage 1 (stage-by-stage batching): compute & cache depth for all photos lacking cache
     depth_times: dict[str, float] = {}
-    need_depth = [p for p in jpgs if force_depth or load_depth_cache(cache_dir, p.stem, model, device="cpu") is None]
+    need_depth = [
+        p
+        for p in jpgs
+        if force_depth or load_depth_cache(cache_dir, p.stem, model, cache_key=depth_keys[p.stem], device="cpu") is None
+    ]
+    preloaded_single: tuple[Path, torch.Tensor, dict[str, Any], float] | None = None
     if need_depth:
         if model == "da2":
             from vr360.depth.models import DA2DepthEstimator
 
-            est: Any = DA2DepthEstimator(config=BaselineDepthConfig(), device=device)
+            est: Any = DA2DepthEstimator(config=depth_cfg, device=device)
             depth_in_w, depth_in_h = 2048, 1024
         else:
             from vr360.depth.moge2 import MoGe2DepthEstimator
 
-            est = MoGe2DepthEstimator(config=MoGe2Config(), device=device)
-            # Decode 4096x2048 so 1024x1024 equatorial tangent views (95° FOV) get crisp 1:1+ source pixels
-            depth_in_w, depth_in_h = 4096, 2048
+            est = MoGe2DepthEstimator(config=depth_cfg, device=device)
+            # 3840x1920 hits libjpeg-turbo's fast 1/4 SIMD IDCT (3880x1940) on 120 MP X6 JPGs
+            # while still supplying >1:1 native pixels to 1024x1024 95°-FOV tangent views!
+            depth_in_w, depth_in_h = 3840, 1920
         click.echo(f"[Stage 1] Loading {model.upper()} on {device} for {len(need_depth)} photos...")
         est.load()
         for idx, p in enumerate(need_depth, start=1):
-            src_rgb, _ = decode_erp_jpeg(p, target_width=depth_in_w, target_height=depth_in_h, device=device)
+            r_deg, p_deg = poses[p.stem]
+            if len(jpgs) == 1:
+                # Single-photo run: decode ONCE at full working resolution and reuse in Stage 2+3!
+                t_dec0 = time.perf_counter()
+                src_full, dec_info = decode_erp_jpeg(p, target_width=width, target_height=height, device=device)
+                src_full = _maybe_level_erp(src_full, r_deg, p_deg)
+                t_dec = time.perf_counter() - t_dec0
+                src_lr = F.interpolate(
+                    src_full.unsqueeze(0),
+                    size=(depth_in_h, depth_in_w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                ).squeeze(0)
+                preloaded_single = (p, src_full, dec_info, t_dec)
+            else:
+                src_lr, _ = decode_erp_jpeg(p, target_width=depth_in_w, target_height=depth_in_h, device=device)
+                src_lr = _maybe_level_erp(src_lr, r_deg, p_deg)
             t0 = time.perf_counter()
-            pred = est.predict(src_rgb, upsample_to_input=False)
+            pred = est.predict(src_lr, upsample_to_input=False)
             if device.type == "cuda":
                 torch.cuda.synchronize()
             dt = time.perf_counter() - t0
             depth_times[p.stem] = dt
-            save_depth_cache(cache_dir, p.stem, pred, extra_meta={"depth_time_s": round(dt, 3)})
+            save_depth_cache(
+                cache_dir,
+                p.stem,
+                pred,
+                cache_key=depth_keys[p.stem],
+                extra_meta={"depth_time_s": round(dt, 3)},
+            )
             click.echo(f"  [{idx}/{len(need_depth)}] {model.upper()} depth {p.name}: {dt:.2f}s")
-            del src_rgb, pred
+            del src_lr, pred
         del est
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -614,7 +707,7 @@ def convert(
     # Load cached depth times for pre-cached photos
     for p in jpgs:
         if p.stem not in depth_times:
-            jp = cache_dir / "depth" / model / f"{p.stem}.json"
+            _, jp = depth_cache_paths(cache_dir, p.stem, model, cache_key=depth_keys[p.stem])
             depth_times[p.stem] = float(json.loads(jp.read_text()).get("depth_time_s", 0.0)) if jp.exists() else 0.0
 
     # Stage 2+3: load BigLaMa (+ ViTMatte) ONCE and run snapping + matting + LDI + LaMa + render + encode
@@ -631,14 +724,22 @@ def convert(
     rows: list[dict[str, Any]] = []
     with ExifToolSession() as et:
         for idx, p in enumerate(jpgs, start=1):
-            t_dec0 = time.perf_counter()
-            src_rgb, _ = decode_erp_jpeg(p, target_width=width, target_height=height, device=device)
-            t_dec = time.perf_counter() - t_dec0
+            if preloaded_single is not None and preloaded_single[0] == p:
+                _, src_rgb, dec_info, t_dec = preloaded_single
+                preloaded_single = None
+            else:
+                r_deg, p_deg = poses[p.stem]
+                t_dec0 = time.perf_counter()
+                src_rgb, dec_info = decode_erp_jpeg(p, target_width=width, target_height=height, device=device)
+                src_rgb = _maybe_level_erp(src_rgb, r_deg, p_deg)
+                t_dec = time.perf_counter() - t_dec0
 
-            raw_pred = load_depth_cache(cache_dir, p.stem, model, device=device)
+            raw_pred = load_depth_cache(cache_dir, p.stem, model, cache_key=depth_keys[p.stem], device=device)
             assert raw_pred is not None
             moge_ref = (
-                load_depth_cache(cache_dir, p.stem, "moge2", device=device) if model == "da2" else None
+                load_depth_cache(cache_dir, p.stem, "moge2", cache_key=moge_keys[p.stem], device=device)
+                if model == "da2"
+                else None
             )
             dt = depth_times.get(p.stem, 0.0)
 
@@ -662,6 +763,7 @@ def convert(
                 decode_time_s=t_dec,
                 matting_refiner=matting_refiner,
                 save_cache=save_ldi_cache,
+                preserve_original_icc=not bool(dec_info.get("is_srgb", True)),
             )
             rows.append(tel)
             sheets.append(Path(tel["contact_sheet"]))
@@ -669,7 +771,7 @@ def convert(
             click.echo(
                 f"  [{idx}/{len(jpgs)}] {p.name} -> {Path(tel['output_jpg']).name} "
                 f"total={tm['total_photo']:.2f}s (depth={tm['depth']:.2f}s snap={tm['snap']:.2f}s "
-                f"matte={tm['matte']:.2f}s lama={tm['inpaint_lama']:.2f}s "
+                f"matte={tm['matte']:.2f}s ldi={tm['ldi_build']:.2f}s lama={tm['inpaint_lama']:.2f}s "
                 f"render={tm['render_ldi']:.2f}s enc={tm['encode_exif']:.2f}s) | "
                 f"max_shift={tel['max_shift_px']:.1f}px"
             )
@@ -742,24 +844,35 @@ def bakeoff(
     ldi_cfg = LDIConfig()
     io_cfg = IOConfig(work_width=width, work_height=height, jpeg_quality=quality, strip_gps=strip_gps)
 
+    moge_cfg = MoGe2Config()
+    da2_cfg = BaselineDepthConfig(circular_two_pass=True)
+    moge_keys = {p.stem: compute_depth_cache_key(moge_cfg, p) for p in jpgs}
+    da2_keys = {p.stem: compute_depth_cache_key(da2_cfg, p) for p in jpgs}
+
     # --- Stage A: MoGe-2 metric depth for all photos -> float16 cache ---
     moge_times: dict[str, float] = {}
-    need_moge = [p for p in jpgs if force_depth or load_depth_cache(cache_dir, p.stem, "moge2", device="cpu") is None]
+    need_moge = [
+        p
+        for p in jpgs
+        if force_depth or load_depth_cache(cache_dir, p.stem, "moge2", cache_key=moge_keys[p.stem], device="cpu") is None
+    ]
     if need_moge:
         from vr360.depth.moge2 import MoGe2DepthEstimator
 
-        click.echo(f"[Stage A] Loading MoGe-2 ({MoGe2Config().model_id}) on {device} for {len(need_moge)} photos...")
-        moge = MoGe2DepthEstimator(config=MoGe2Config(), device=device)
+        click.echo(f"[Stage A] Loading MoGe-2 ({moge_cfg.model_id}) on {device} for {len(need_moge)} photos...")
+        moge = MoGe2DepthEstimator(config=moge_cfg, device=device)
         moge.load()
         for idx, p in enumerate(need_moge, start=1):
-            src_lr, _ = decode_erp_jpeg(p, target_width=4096, target_height=2048, device=device)
+            src_lr, _ = decode_erp_jpeg(p, target_width=3840, target_height=1920, device=device)
             t0 = time.perf_counter()
             pred = moge.predict(src_lr, upsample_to_input=False)
             if device.type == "cuda":
                 torch.cuda.synchronize()
             dt = time.perf_counter() - t0
             moge_times[p.stem] = dt
-            save_depth_cache(cache_dir, p.stem, pred, extra_meta={"depth_time_s": round(dt, 3)})
+            save_depth_cache(
+                cache_dir, p.stem, pred, cache_key=moge_keys[p.stem], extra_meta={"depth_time_s": round(dt, 3)}
+            )
             click.echo(
                 f"  [{idx}/{len(need_moge)}] MoGe-2 {p.name}: {dt:.2f}s "
                 f"(sky={pred.meta.get('sky_pct')}%, max_view_adj={pred.meta.get('max_view_scale_adj_pct')}%)"
@@ -771,12 +884,16 @@ def bakeoff(
 
     # --- Stage B: DA² circular 2-pass depth for all photos -> float16 cache ---
     da2_times: dict[str, float] = {}
-    need_da2 = [p for p in jpgs if force_depth or load_depth_cache(cache_dir, p.stem, "da2", device="cpu") is None]
+    need_da2 = [
+        p
+        for p in jpgs
+        if force_depth or load_depth_cache(cache_dir, p.stem, "da2", cache_key=da2_keys[p.stem], device="cpu") is None
+    ]
     if need_da2:
         from vr360.depth.models import DA2DepthEstimator
 
-        click.echo(f"[Stage B] Loading DA² ({BaselineDepthConfig().model_id}) on {device} for {len(need_da2)} photos...")
-        da2 = DA2DepthEstimator(config=BaselineDepthConfig(circular_two_pass=True), device=device)
+        click.echo(f"[Stage B] Loading DA² ({da2_cfg.model_id}) on {device} for {len(need_da2)} photos...")
+        da2 = DA2DepthEstimator(config=da2_cfg, device=device)
         da2.load()
         for idx, p in enumerate(need_da2, start=1):
             src_lr, _ = decode_erp_jpeg(p, target_width=2048, target_height=1024, device=device)
@@ -786,7 +903,9 @@ def bakeoff(
                 torch.cuda.synchronize()
             dt = time.perf_counter() - t0
             da2_times[p.stem] = dt
-            save_depth_cache(cache_dir, p.stem, pred, extra_meta={"depth_time_s": round(dt, 3)})
+            save_depth_cache(
+                cache_dir, p.stem, pred, cache_key=da2_keys[p.stem], extra_meta={"depth_time_s": round(dt, 3)}
+            )
             click.echo(f"  [{idx}/{len(need_da2)}] DA² (2-pass circular) {p.name}: {dt:.2f}s")
             del src_lr, pred
         del da2
@@ -796,10 +915,10 @@ def bakeoff(
     # Read cached depth times for any pre-cached photos
     for p in jpgs:
         if p.stem not in moge_times:
-            jp = cache_dir / "depth" / "moge2" / f"{p.stem}.json"
+            _, jp = depth_cache_paths(cache_dir, p.stem, "moge2", cache_key=moge_keys[p.stem])
             moge_times[p.stem] = float(json.loads(jp.read_text()).get("depth_time_s", 0.0)) if jp.exists() else 0.0
         if p.stem not in da2_times:
-            jp = cache_dir / "depth" / "da2" / f"{p.stem}.json"
+            _, jp = depth_cache_paths(cache_dir, p.stem, "da2", cache_key=da2_keys[p.stem])
             da2_times[p.stem] = float(json.loads(jp.read_text()).get("depth_time_s", 0.0)) if jp.exists() else 0.0
 
     # --- Stage C: Single-pass LDI + LaMa + grain + render + encode for BOTH models + comparisons ---
@@ -826,11 +945,11 @@ def bakeoff(
             stem = p.stem
             click.echo(f"[{idx}/{len(jpgs)}] Processing M1+M3 for {p.name}...")
             t_dec0 = time.perf_counter()
-            src_rgb, _ = decode_erp_jpeg(p, target_width=width, target_height=height, device=device)
+            src_rgb, dec_info = decode_erp_jpeg(p, target_width=width, target_height=height, device=device)
             t_dec = time.perf_counter() - t_dec0
 
-            moge_pred = load_depth_cache(cache_dir, stem, "moge2", device=device)
-            da2_pred = load_depth_cache(cache_dir, stem, "da2", device=device)
+            moge_pred = load_depth_cache(cache_dir, stem, "moge2", cache_key=moge_keys[stem], device=device)
+            da2_pred = load_depth_cache(cache_dir, stem, "da2", cache_key=da2_keys[stem], device=device)
             assert moge_pred is not None and da2_pred is not None
 
             # Run MoGe-2 M1+M3
@@ -853,7 +972,15 @@ def bakeoff(
                 depth_time_s=moge_times[stem],
                 decode_time_s=t_dec,
                 matting_refiner=matting_refiner,
+                preserve_original_icc=not bool(dec_info.get("is_srgb", True)),
             )
+            # Offload full-res MoGe-2 outputs to CPU before running DA² to prevent 12K+ VRAM OOM!
+            moge_d_hr = moge_d_hr.cpu()
+            moge_l = moge_l.cpu()
+            moge_r = moge_r.cpu()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
             moge_rows.append(moge_tel)
             moge_sheets.append(Path(moge_tel["contact_sheet"]))
             tm_m = moge_tel["timings_s"]
@@ -883,7 +1010,11 @@ def bakeoff(
                 depth_time_s=da2_times[stem],
                 decode_time_s=t_dec,
                 matting_refiner=matting_refiner,
+                preserve_original_icc=not bool(dec_info.get("is_srgb", True)),
             )
+            da2_d_hr = da2_d_hr.cpu()
+            da2_l = da2_l.cpu()
+            da2_r = da2_r.cpu()
             da2_rows.append(da2_tel)
             da2_sheets.append(Path(da2_tel["contact_sheet"]))
             tm_d = da2_tel["timings_s"]

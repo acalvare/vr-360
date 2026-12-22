@@ -11,6 +11,7 @@ Follows PLAN.md §4:
 from __future__ import annotations
 
 import io
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageCms
-from turbojpeg import TJPF_RGB, TJSAMP_420, TurboJPEG
+from turbojpeg import TJPF_RGB, TJSAMP_420, TJSAMP_444, TurboJPEG
 
 _TURBOJPEG_SINGLETON: dict[str | None, TurboJPEG] = {}
 
@@ -93,15 +94,21 @@ def _extract_icc_profile(jpeg_bytes: bytes) -> bytes | None:
     return b"".join(chunks[i] for i in range(1, total_chunks + 1))
 
 
-def _normalize_icc_to_srgb(rgb_u8: np.ndarray, icc_bytes: bytes | None) -> np.ndarray:
-    """Convert RGB uint8 image from embedded ICC profile to sRGB if non-sRGB."""
+def _normalize_icc_to_srgb(rgb_u8: np.ndarray, icc_bytes: bytes | None) -> tuple[np.ndarray, bool]:
+    """Convert RGB uint8 image from embedded ICC profile to sRGB if non-sRGB.
+
+    Returns:
+        (rgb_u8, is_srgb): is_srgb is True when the output pixels are guaranteed to be in sRGB
+        (either no profile, already sRGB, or successfully transformed to sRGB); False only when
+        an exotic/corrupt profile failed to parse and the original pixels were preserved as-is.
+    """
     if not icc_bytes:
-        return rgb_u8
+        return rgb_u8, True
     try:
         src_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
         desc = ImageCms.getProfileDescription(src_profile) or ""
         if "srgb" in desc.lower():
-            return rgb_u8
+            return rgb_u8, True
         dst_profile = ImageCms.createProfile("sRGB")
         transform = ImageCms.buildTransformFromOpenProfiles(
             src_profile,
@@ -112,10 +119,14 @@ def _normalize_icc_to_srgb(rgb_u8: np.ndarray, icc_bytes: bytes | None) -> np.nd
         )
         pil_img = Image.fromarray(rgb_u8, mode="RGB")
         converted = ImageCms.applyTransform(pil_img, transform)
-        return np.asarray(converted, dtype=np.uint8)
-    except Exception:
-        # If an exotic/corrupt profile cannot be parsed, preserve original sRGB-assumed pixels
-        return rgb_u8
+        return np.asarray(converted, dtype=np.uint8), True
+    except Exception as exc:
+        warnings.warn(
+            f"Failed to parse/convert embedded ICC profile to sRGB ({exc}); preserving original pixel colors.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return rgb_u8, False
 
 
 def _choose_dct_scaling_factor(
@@ -178,11 +189,11 @@ def decode_erp_jpeg(
     )
 
     icc_bytes = _extract_icc_profile(jpeg_bytes)
-    rgb_u8 = _normalize_icc_to_srgb(rgb_u8, icc_bytes)
+    rgb_u8, is_srgb = _normalize_icc_to_srgb(rgb_u8, icc_bytes)
 
-    # Convert to [3, H, W] float32 in [0, 1] and resize on target device
+    # Convert to [3, H, W] float32 in [0, 1] without redundant CPU memcpy and resize on target device
     tensor = (
-        torch.from_numpy(np.array(rgb_u8, dtype=np.uint8, copy=True))
+        torch.from_numpy(np.ascontiguousarray(rgb_u8))
         .to(device=device, dtype=torch.float32)
         .permute(2, 0, 1)
         .div_(255.0)
@@ -204,6 +215,7 @@ def decode_erp_jpeg(
         "decoded_shape": (int(rgb_u8.shape[1]), int(rgb_u8.shape[0])),
         "work_shape": (target_width, target_height),
         "had_icc_profile": icc_bytes is not None,
+        "is_srgb": is_srgb,
     }
     return tensor, info
 
@@ -238,6 +250,7 @@ def encode_tb_jpeg(
     out_path: str | Path,
     *,
     quality: int = 95,
+    subsample: int = TJSAMP_420,
     lib_path: str | None = None,
 ) -> Path:
     """Encode an Over-Under RGB uint8 array [2H, W, 3] as a baseline (non-progressive) JPEG."""
@@ -249,8 +262,19 @@ def encode_tb_jpeg(
         np.ascontiguousarray(tb_rgb_u8),
         quality=quality,
         pixel_format=TJPF_RGB,
-        jpeg_subsample=TJSAMP_420,
+        jpeg_subsample=subsample,
         flags=0,
     )
     out_path.write_bytes(buf)
     return out_path
+
+
+__all__ = [
+    "TJSAMP_420",
+    "TJSAMP_444",
+    "decode_erp_jpeg",
+    "encode_tb_jpeg",
+    "find_turbojpeg_lib",
+    "get_turbojpeg",
+    "stack_top_bottom",
+]

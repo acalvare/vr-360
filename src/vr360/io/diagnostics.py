@@ -273,10 +273,14 @@ def render_bakeoff_comparison(
     da2_d_u8 = _colorize_inverse_depth(da2_depth_m, panel_h, panel_w)
     moge_d_u8 = _colorize_inverse_depth(moge2_depth_m, panel_h, panel_w)
 
-    da2_ana = make_anaglyph(da2_left_rgb, da2_right_rgb)
-    moge_ana = make_anaglyph(moge2_left_rgb, moge2_right_rgb)
-    da2_ana_u8 = _tensor_to_u8_hwc(da2_ana, panel_h, panel_w)
-    moge_ana_u8 = _tensor_to_u8_hwc(moge_ana, panel_h, panel_w)
+    # Downsample to panel size BEFORE constructing overview anaglyphs (prevents 12K VRAM spike!)
+    def _small_ana(l_t: torch.Tensor, r_t: torch.Tensor) -> np.ndarray:
+        ls = F.interpolate(l_t.detach().float().unsqueeze(0), size=(panel_h, panel_w), mode="area").squeeze(0)
+        rs = F.interpolate(r_t.detach().float().unsqueeze(0), size=(panel_h, panel_w), mode="area").squeeze(0)
+        return _tensor_to_u8_hwc(make_anaglyph(ls, rs), panel_h, panel_w)
+
+    da2_ana_u8 = _small_ana(da2_left_rgb, da2_right_rgb)
+    moge_ana_u8 = _small_ana(moge2_left_rgb, moge2_right_rgb)
 
     # Default 1:1 focus crops: wrap seam + most-foreground/high-disparity subject area!
     if focus_crops is None:
@@ -326,9 +330,11 @@ def render_bakeoff_comparison(
     y_curr = y_r2 + label_h + panel_h + pad
     for desc, cx, cy in focus_crops:
         da2_l_c = _crop_circular(da2_left_rgb, cx, cy, crop_h, crop_w)
-        da2_a_c = _crop_circular(da2_ana, cx, cy, crop_h, crop_w)
+        da2_r_c = _crop_circular(da2_right_rgb, cx, cy, crop_h, crop_w)
+        da2_a_c = np.stack((da2_l_c[..., 0], da2_r_c[..., 1], da2_r_c[..., 2]), axis=-1)
         moge_l_c = _crop_circular(moge2_left_rgb, cx, cy, crop_h, crop_w)
-        moge_a_c = _crop_circular(moge_ana, cx, cy, crop_h, crop_w)
+        moge_r_c = _crop_circular(moge2_right_rgb, cx, cy, crop_h, crop_w)
+        moge_a_c = np.stack((moge_l_c[..., 0], moge_r_c[..., 1], moge_r_c[..., 2]), axis=-1)
 
         draw.text((pad, y_curr), f"DA² 1:1 — {desc} (Left RGB | Anaglyph)", fill=(140, 235, 190), font=font_label)
         canvas.paste(Image.fromarray(da2_l_c), (pad, y_curr + label_h))

@@ -32,8 +32,6 @@ ALLOWLIST_BASE_TAGS = (
     "ISO",
     "FocalLength",
     "FocalLengthIn35mmFormat",
-    "ColorSpace",
-    "ICC_Profile",
 )
 
 
@@ -122,24 +120,29 @@ def _build_copy_args(
     strip_gps: bool = False,
     output_width: int | None = None,
     output_height: int | None = None,
+    preserve_original_icc: bool = False,
 ) -> list[str]:
     args = [
         "-overwrite_original",
-        "-all=",  # Start clean so no stale GPano / XMP / orientation survives
+        "-all=",  # Start clean so no stale GPano / XMP / orientation / non-sRGB ICC survives
         "-tagsFromFile",
         str(src_path),
     ]
     for tag in ALLOWLIST_BASE_TAGS:
         args.append(f"-{tag}")
+    if preserve_original_icc:
+        args.extend(["-ColorSpace", "-ICC_Profile"])
     if not strip_gps:
         args.append("-GPS:all")
-    # Explicitly ensure GPano and Orientation are absent / normal
+    # Explicitly ensure GPano is absent, Orientation is normal, and ColorSpace matches sRGB pixels
     args.extend(
         [
             "-XMP-GPano:all=",
             "-Orientation=Horizontal (normal)",
         ]
     )
+    if not preserve_original_icc:
+        args.append("-ColorSpace=sRGB")
     if output_width is not None:
         args.append(f"-ExifImageWidth={int(output_width)}")
     if output_height is not None:
@@ -155,6 +158,7 @@ def copy_allowlisted_metadata(
     strip_gps: bool = False,
     output_width: int | None = None,
     output_height: int | None = None,
+    preserve_original_icc: bool = False,
     session: ExifToolSession | None = None,
     exiftool_path: str | None = None,
 ) -> str:
@@ -165,6 +169,7 @@ def copy_allowlisted_metadata(
         strip_gps=strip_gps,
         output_width=output_width,
         output_height=output_height,
+        preserve_original_icc=preserve_original_icc,
     )
     if session is not None:
         return session.execute(*args)
