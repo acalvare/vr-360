@@ -1,0 +1,19 @@
+# Local virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Pipeline media, generated outputs, and model caches
+input/
+output/
+cache/
+third_party/
+
+# Windows/WSL metadata sidecars
+*:Zone.Identifier
+*.Zone.Identifier
