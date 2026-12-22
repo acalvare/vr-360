@@ -13,7 +13,6 @@ input/
 output/
 cache/
 third_party/
-.certs/
 
 # Windows/WSL metadata sidecars
 *:Zone.Identifier
