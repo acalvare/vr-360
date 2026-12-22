@@ -94,23 +94,29 @@ def _bimodal_snap_level(
     rel_pos = (disp - d_min) / span.clamp_min(1e-6)  # 0 = pure BG, 1 = pure FG
 
     if restrict_to_ramp:
-        # Eligible pixels: intermediate ramp (0.06..0.94) OR directly adjacent (1-2 px) to the cliff
-        d_max_n, d_min_n = _circular_max_min_pool(disp, min(2, radius))
+        # Eligible pixels: intermediate ramp (0.06..0.94) OR within `near_r` px of the coarse cliff
+        # Keep near_r <= radius - 2 so the window always reaches pure non-band FG & BG anchors!
+        near_r = max(1, min(4, radius - 2))
+        d_max_n, d_min_n = _circular_max_min_pool(disp, near_r)
         near_cliff = (d_max_n - d_min_n) > (0.5 * disp_jump_abs)
         band = is_jump & (((rel_pos > 0.06) & (rel_pos < 0.94)) | near_cliff)
     else:
-        # Fine pyramid refinement: strictly within 2 px of the already-snapped contour
-        d_max_n, d_min_n = _circular_max_min_pool(disp, min(2, radius))
+        # Fine pyramid refinement: within `radius - 1` px of snapped contour so anchors lie inside window
+        near_r = max(1, min(2, radius - 1))
+        d_max_n, d_min_n = _circular_max_min_pool(disp, near_r)
         band = is_jump & ((d_max_n - d_min_n) > disp_jump_abs)
 
     if not bool(band.any()):
         return disp, band
 
     inv_2sig2 = 1.0 / (2.0 * max(color_sigma, 1e-3) ** 2)
-    spatial_sig2 = max(1.0, (0.65 * radius) ** 2)
+    spatial_sig2 = max(1.0, (0.75 * radius) ** 2)
 
     disp_pad = _circular_pad_2d(disp, radius, radius)
     col_pad = _circular_pad_2d(opp_col, radius, radius)
+    # Exclude uncertain `band` pixels from FG/BG color anchors so an erroneous depth overshoot
+    # (e.g. white wall erroneously at FG depth) NEVER votes as its own FG color anchor!
+    anc_pad = _circular_pad_2d((~band).float(), radius, radius) > 0.5
 
     out_disp = disp.clone()
 
@@ -132,6 +138,7 @@ def _bimodal_snap_level(
 
         col_c = opp_col[:, y0:y1, :]
 
+        # Strict non-band anchor accumulators + fallback all-neighbor accumulators (for thin poles)
         sum_w_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
         sum_wd_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
         cnt_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
@@ -139,6 +146,14 @@ def _bimodal_snap_level(
         sum_w_bg = torch.zeros((sh, w), device=device, dtype=torch.float32)
         sum_wd_bg = torch.zeros((sh, w), device=device, dtype=torch.float32)
         cnt_bg = torch.zeros((sh, w), device=device, dtype=torch.float32)
+
+        fb_w_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
+        fb_wd_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
+        fb_cnt_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
+
+        fb_w_bg = torch.zeros((sh, w), device=device, dtype=torch.float32)
+        fb_wd_bg = torch.zeros((sh, w), device=device, dtype=torch.float32)
+        fb_cnt_bg = torch.zeros((sh, w), device=device, dtype=torch.float32)
 
         offsets = range(-radius, radius + 1)
         for dy in offsets:
@@ -151,12 +166,15 @@ def _bimodal_snap_level(
 
                 nb_d = disp_pad[py0:py1, px0:px1]
                 nb_c = col_pad[:, py0:py1, px0:px1]
+                nb_anc = anc_pad[py0:py1, px0:px1].to(torch.float32)
                 diff = nb_c - col_c
                 dist2 = diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]
                 w_col = torch.exp(-dist2 * inv_2sig2) * w_sp
 
-                is_fg = (nb_d >= fg_thr).to(torch.float32)
-                is_bg = (nb_d <= bg_thr).to(torch.float32)
+                is_fg_all = (nb_d >= fg_thr).to(torch.float32)
+                is_bg_all = (nb_d <= bg_thr).to(torch.float32)
+                is_fg = is_fg_all * nb_anc
+                is_bg = is_bg_all * nb_anc
 
                 w_fg = w_col * is_fg
                 sum_w_fg.add_(w_fg)
@@ -168,17 +186,57 @@ def _bimodal_snap_level(
                 sum_wd_bg.add_(w_bg * nb_d)
                 cnt_bg.add_(is_bg * w_sp)
 
-        aff_fg = sum_w_fg / cnt_fg.clamp_min(1e-6)
-        aff_bg = sum_w_bg / cnt_bg.clamp_min(1e-6)
+                # Fallback (exclude self dy==0,dx==0 so an overshoot pixel still never anchors itself!)
+                if dy != 0 or dx != 0:
+                    fw_fg = w_col * is_fg_all
+                    fb_w_fg.add_(fw_fg)
+                    fb_wd_fg.add_(fw_fg * nb_d)
+                    fb_cnt_fg.add_(is_fg_all * w_sp)
 
-        fg_val = torch.where(sum_w_fg > 1e-7, sum_wd_fg / sum_w_fg.clamp_min(1e-7), d_hi)
-        bg_val = torch.where(sum_w_bg > 1e-7, sum_wd_bg / sum_w_bg.clamp_min(1e-7), d_lo)
+                    fw_bg = w_col * is_bg_all
+                    fb_w_bg.add_(fw_bg)
+                    fb_wd_bg.add_(fw_bg * nb_d)
+                    fb_cnt_bg.add_(is_bg_all * w_sp)
 
-        # Mild depth-proximity + foreground-protective prior:
-        # - For strongly foreground pixels (rel_s > 0.72), require clear BG color dominance to flip
-        # - For uncertain pixels (rel_s ~= 0.5), gentle fg_protect_bias prevents tearing off dark hair/ears
-        fg_prior = fg_protect_bias * torch.where(rel_s > 0.72, torch.full_like(rel_s, 1.35), torch.ones_like(rel_s))
-        bg_prior = torch.where(rel_s < 0.25, torch.full_like(rel_s, 1.25), torch.ones_like(rel_s))
+        has_fg_anc = cnt_fg > 1e-4
+        has_bg_anc = cnt_bg > 1e-4
+        eff_w_fg = torch.where(has_fg_anc, sum_w_fg, fb_w_fg)
+        eff_wd_fg = torch.where(has_fg_anc, sum_wd_fg, fb_wd_fg)
+        eff_cnt_fg = torch.where(has_fg_anc, cnt_fg, fb_cnt_fg)
+
+        eff_w_bg = torch.where(has_bg_anc, sum_w_bg, fb_w_bg)
+        eff_wd_bg = torch.where(has_bg_anc, sum_wd_bg, fb_wd_bg)
+        eff_cnt_bg = torch.where(has_bg_anc, cnt_bg, fb_cnt_bg)
+
+        aff_fg = eff_w_fg / eff_cnt_fg.clamp_min(1e-6)
+        aff_bg = eff_w_bg / eff_cnt_bg.clamp_min(1e-6)
+
+        fg_val = torch.where(eff_w_fg > 1e-7, eff_wd_fg / eff_w_fg.clamp_min(1e-7), d_hi)
+        bg_val = torch.where(eff_w_bg > 1e-7, eff_wd_bg / eff_w_bg.clamp_min(1e-7), d_lo)
+
+        # Symmetric ambiguity-gated hysteresis prior:
+        # - When foreground and background colors are clearly distinct (|aff_fg - aff_bg| >= 0.22),
+        #   true color affinity snaps depth overshoots/undershoots cleanly onto the exact RGB edge!
+        # - When colors are ambiguous (|aff_fg - aff_bg| < 0.22), strongly preserve each pixel's
+        #   existing side (pure BG stays BG with zero outward expansion; pure FG stays FG so dark
+        #   hair/ears against dark rocks never erode), with gentle FG preference strictly on ramps!
+        ambiguous = torch.abs(aff_fg - aff_bg) < 0.22
+        is_pure_fg_s = rel_s > 0.72
+        is_pure_bg_s = rel_s < 0.25
+        fg_prior = torch.where(
+            ambiguous,
+            torch.where(
+                is_pure_fg_s,
+                torch.full_like(rel_s, 1.45),
+                torch.where(is_pure_bg_s, torch.ones_like(rel_s), torch.full_like(rel_s, 1.15)),
+            ),
+            torch.full_like(rel_s, 1.05),
+        )
+        bg_prior = torch.where(
+            ambiguous & is_pure_bg_s,
+            torch.full_like(rel_s, 1.45),
+            torch.ones_like(rel_s),
+        )
 
         choose_fg = (aff_fg * fg_prior) >= (aff_bg * bg_prior)
         snapped_s = torch.where(choose_fg, fg_val, bg_val)
@@ -335,8 +393,9 @@ def snap_depth_edges(
     for idx, lw in enumerate(widths):
         lh = h_hr if lw == w_hr else max(1, round(h_hr * (lw / float(w_hr))))
         if idx == 0:
-            # Coarsest native level: 2 silhouette-anchored r=5 passes collapse 10-20px multi-view ramps
-            levels.append((lh, lw, 5 if lw <= 3200 else 4, 2, True))
+            # Coarsest native level: r=6 with near_r=4 lets anchor window reach cleanly past
+            # 10-20 px multi-view overshoots onto pure FG and pure BG interiors!
+            levels.append((lh, lw, 6 if lw <= 3200 else 5, 3, True))
         else:
             levels.append((lh, lw, 3, 1, False))
 
