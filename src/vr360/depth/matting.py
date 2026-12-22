@@ -1,18 +1,17 @@
 """Depth-trimap-guided ViTMatte neural alpha matting & regularized FG color estimation.
 
-Eliminates the stereoscopic "floating cutout outline" around people's heads, hair, hats,
-ears, and foliage without letting wispy hair detach onto the background:
-1. Builds a local multi-depth-safe trimap strictly around snapped depth discontinuities
-   (definite FG inside, unknown band straddling the cliff, definite BG outside, with
-   medial-axis preservation for thin poles/branches).
-2. Runs batched `hustvl/vitmatte-base-composition-1k` in BF16 on active circular 1024x1024
-   tiles (~69 ms/tile on RTX 4090).
-3. Reassigns depth & alpha strictly by ViTMatte's hair-strand-accurate continuous alpha:
-   - Pure background (`alpha <= 0.04`) stays 100% back at background depth (ZERO floating aura!).
-   - Semi-transparent hair/edges (`0.04 < alpha < 0.96`) move at foreground depth with exact
-     continuous alpha and regularized closed-form foreground color `F` (zero wall tint, zero
-     dark halo ringing).
-   - Solid foreground (`alpha >= 0.96`) keeps untouched 8K RGB at foreground depth.
+Eliminates stereoscopic floating cutout outlines around near/midground people, hair, hats,
+and foreground silhouettes while preserving delicate hair strands and avoiding multi-depth
+T-junction corruption:
+1. Depth-gates matting strictly to near/midground occluders (`d_fg <= 4.5 m`, skipping far
+   12–18 m tree canopies and mountain-vs-sky boundaries).
+2. Computes the trimap unknown band globally with circular X wrap (`circular_x=True`) and
+   uses a centered `±180°` circular tile grid with exact partition-of-unity blending.
+3. Uses zero-sync log2 GPU Jump Flooding (Voronoi nearest-seed EDT) with upper-tier
+   foreground protection at 3-depth T-junctions — zero CUDA sync stalls and zero cross-depth
+   bleed between poles, hills, and sky.
+4. Smoothly tapers low-alpha color decontamination back to raw RGB below `decontam_fade_end`
+   so faint alpha pixels never paint floating foreground-colored veils.
 """
 
 from __future__ import annotations
@@ -25,7 +24,14 @@ import torch.nn.functional as F
 
 from vr360.config import MattingConfig
 from vr360.depth.snapping import SnappedDepthResult, _circular_max_min_pool
-from vr360.ldi.inpaint import _make_tile_weight, _push_pull_fill_background
+from vr360.geometry.tiling import (
+    TileSpec,
+    add_circular_tile,
+    build_centered_circular_grid,
+    make_partition_tile_weight,
+    slice_circular_tile,
+)
+from vr360.ldi.inpaint import _push_pull_fill_background
 
 
 @dataclass
@@ -77,53 +83,87 @@ def _local_max_min_2d(x: torch.Tensor, radius: int) -> tuple[torch.Tensor, torch
     return mx.squeeze(0).squeeze(0), mn.squeeze(0).squeeze(0)
 
 
-def _local_diffuse_from_mask(
+def _jump_flood_nearest_2d(
     vals: torch.Tensor,  # [H, W] or [C, H, W]
     valid_mask: torch.Tensor,  # [H, W] bool
     *,
-    max_steps: int,
+    max_radius: int,
     fallback: torch.Tensor | None = None,
+    smooth_result: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Strictly local distance-bounded nearest-valid extrapolation on a tile.
+    """Zero-sync log2 GPU Jump Flooding (Voronoi nearest-seed EDT) bounded by `max_radius`.
 
-    Expands valid values outward 1 pixel per iteration (3x3 average of already-reached
-    neighbors) for at most `max_steps` pixels. Guarantees distant objects at completely
-    different depths/colors can NEVER bleed across a tile into an unrelated cliff!
+    Runs in O(log2(max_radius)) steps (typically 5 steps for max_radius <= 32) with ZERO
+    GPU->CPU stream synchronizations. Strictly preserves per-object depth tiers without
+    averaging across distinct depth discontinuities or max-pooling adjacent closer objects.
     """
     is_2d = vals.ndim == 2
     v = vals.unsqueeze(0) if is_2d else vals  # [C, H, W]
-    known = valid_mask.clone()
-    out = torch.where(known.unsqueeze(0), v, torch.zeros_like(v))
+    _, h, w = v.shape
+    device = v.device
 
-    for _ in range(max_steps):
-        if bool(known.all()):
-            break
-        k_f = known.to(v.dtype).unsqueeze(0).unsqueeze(0)  # [1, 1, H, W]
-        sum_w = F.avg_pool2d(F.pad(k_f, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1).squeeze(0).squeeze(0)
-        can_fill = (~known) & (sum_w > 1e-6)
-        if not bool(can_fill.any()):
-            break
-        sum_v = F.avg_pool2d(
-            F.pad((out * known.to(v.dtype).unsqueeze(0)).unsqueeze(0), (1, 1, 1, 1), mode="replicate"),
-            kernel_size=3,
-            stride=1,
-        ).squeeze(0)  # [C, H, W]
-        avg_v = sum_v / sum_w.clamp_min(1e-6).unsqueeze(0)
-        out = torch.where(can_fill.unsqueeze(0), avg_v, out)
-        known = known | can_fill
+    inf_coord = -100_000
+    inf_d2 = 1_000_000_000
 
-    if fallback is not None and not bool(known.all()):
+    yy = torch.arange(h, device=device, dtype=torch.int32)[:, None].expand(h, w)
+    xx = torch.arange(w, device=device, dtype=torch.int32)[None, :].expand(h, w)
+
+    best_y = torch.where(valid_mask, yy, torch.full((h, w), inf_coord, device=device, dtype=torch.int32))
+    best_x = torch.where(valid_mask, xx, torch.full((h, w), inf_coord, device=device, dtype=torch.int32))
+    best_d2 = torch.where(valid_mask, torch.zeros((h, w), device=device, dtype=torch.int32), torch.full((h, w), inf_d2, device=device, dtype=torch.int32))
+
+    # Power-of-2 step schedule covering max_radius (e.g. 16, 8, 4, 2, 1)
+    max_p = 1
+    while max_p * 2 <= max(1, max_radius):
+        max_p *= 2
+    steps: list[int] = []
+    s = max_p
+    while s >= 1:
+        steps.append(s)
+        s //= 2
+
+    # 8-neighbor Jump Flooding pass (zero CPU syncs!)
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    for step in steps:
+        py = F.pad(best_y[None, None].float(), (step, step, step, step), mode="constant", value=float(inf_coord))[0, 0].to(torch.int32)
+        px = F.pad(best_x[None, None].float(), (step, step, step, step), mode="constant", value=float(inf_coord))[0, 0].to(torch.int32)
+        for dy_s, dx_s in offsets:
+            y0 = step + dy_s * step
+            x0 = step + dx_s * step
+            cy = py[y0 : y0 + h, x0 : x0 + w]
+            cx = px[y0 : y0 + h, x0 : x0 + w]
+            has_seed = cy > -50_000
+            dy_c = yy - cy
+            dx_c = xx - cx
+            cand_d2 = torch.where(has_seed, dy_c * dy_c + dx_c * dx_c, torch.full_like(best_d2, inf_d2))
+            better = cand_d2 < best_d2
+            best_d2 = torch.where(better, cand_d2, best_d2)
+            best_y = torch.where(better, cy, best_y)
+            best_x = torch.where(better, cx, best_x)
+
+    reached = best_d2 <= (max_radius * max_radius)
+    gy = best_y.clamp(0, h - 1).to(torch.long)
+    gx = best_x.clamp(0, w - 1).to(torch.long)
+    flat_idx = (gy * w + gx).reshape(-1)
+    c = v.shape[0]
+    gathered = v.reshape(c, h * w)[:, flat_idx].reshape(c, h, w)
+
+    if smooth_result:
+        # Gentle 3x3 smoothing strictly outside seeds softens single-pixel Voronoi seams on RGB colors
+        sm = F.avg_pool2d(F.pad(gathered[None], (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)[0]
+        gathered = torch.where(valid_mask.unsqueeze(0), v, sm)
+
+    if fallback is not None:
         fb = fallback.unsqueeze(0) if is_2d else fallback
-        out = torch.where(known.unsqueeze(0), out, fb)
-    elif not bool(known.all()):
-        out = torch.where(known.unsqueeze(0), out, v)
+        out = torch.where(reached.unsqueeze(0), gathered, fb)
+    else:
+        out = torch.where(reached.unsqueeze(0), gathered, v)
 
-    return (out[0] if is_2d else out), known
+    return (out[0] if is_2d else out), reached
 
 
 def _push_pull_scalar(vals: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
     """Fast GPU multiscale push-pull extrapolation for a single-channel [H, W] scalar field."""
-    # Reuse push-pull without clamping to [0, 1] by scaling to [0, 1] and restoring
     if not bool(valid_mask.any()) or bool(valid_mask.all()):
         return vals
     v_min = float(vals[valid_mask].min().item())
@@ -196,7 +236,7 @@ class ViTMatteRefiner:
         *,
         sky_disp_thresh: float = 1e-4,
     ) -> MattedDepthResult:
-        """Refine snapped foreground/background edges with depth-trimap-guided ViTMatte."""
+        """Refine snapped near/midground foreground edges with depth-trimap-guided ViTMatte."""
         cfg = self.cfg
         _, h, w = rgb_hr.shape
         device = rgb_hr.device
@@ -212,15 +252,20 @@ class ViTMatteRefiner:
                 stats={"enabled": False, "tiles_matted": 0},
             )
 
-        # Scale trimap widths cleanly with working resolution (at 8K: in=10px, out=16px; at 12K: in=15px, out=24px)
+        # Scale trimap widths cleanly with working resolution (at 8K: in=4px, out=10px; at 12K: in=6px, out=15px)
         scale_res = w / 8192.0
-        r_in = max(3, min(28, round(cfg.trimap_in_px_8k * scale_res)))
-        r_out = max(4, min(36, round(cfg.trimap_out_px_8k * scale_res)))
+        r_in = max(2, min(20, round(cfg.trimap_in_px_8k * scale_res)))
+        r_out = max(4, min(28, round(cfg.trimap_out_px_8k * scale_res)))
 
-        # Detect exact 1-px snapped depth cliffs
+        # Depth-gate cliffs strictly to near/midground occluders (d_fg <= ~4.5 m),
+        # skipping distant 12-18 m tree canopies & mountain-vs-sky ridges!
         d_max1, d_min1 = _circular_max_min_pool(disp, 1)
         span1 = d_max1 - d_min1
-        cliff = (span1 > cfg.disp_jump_abs) & ((span1 / (d_max1 + 0.05)) > cfg.disp_jump_rel)
+        cliff = (
+            (d_max1 >= cfg.min_fg_disp)
+            & (span1 > cfg.disp_jump_abs)
+            & ((span1 / (d_max1 + 0.05)) > cfg.disp_jump_rel)
+        )
         if not bool(cliff.any()):
             return MattedDepthResult(
                 radial_m=snapped.radial_m,
@@ -231,33 +276,21 @@ class ViTMatteRefiner:
                 stats={"enabled": True, "tiles_matted": 0, "unknown_pct": 0.0},
             )
 
+        # Compute trimap dilation masks ONCE globally with circular X wrap so cliffs right next to
+        # tile borders or theta = +-180° NEVER clip!
+        near_in_g = _separable_max_pool_2d(cliff, r_in, circular_x=True)
+        near_out_g = _separable_max_pool_2d(cliff, r_out, circular_x=True)
+
         crop_sz = min(cfg.crop_size, h, w)
-        # Ensure crop_sz is a multiple of 32 for ViTMatte
         crop_sz = max(64, (crop_sz // 32) * 32)
         overlap = min(cfg.crop_overlap, crop_sz // 4)
-        stride = max(64, crop_sz - overlap)
+        all_tiles = build_centered_circular_grid(h, w, crop_sz, overlap)
 
-        y_starts = list(range(0, max(1, h - crop_sz), stride))
-        if not y_starts or y_starts[-1] + crop_sz < h:
-            y_starts.append(max(0, h - crop_sz))
-        x_starts = list(range(0, w, stride))
-
-        # Circularly padded views in X so tiles crossing +-180° wrap seam get seamless context!
-        pad_x = crop_sz
-        rgb_xpad = torch.cat((rgb_hr, rgb_hr[:, :, :pad_x]), dim=2)
-        disp_xpad = torch.cat((disp, disp[:, :pad_x]), dim=1)
-        cliff_xpad = torch.cat((cliff, cliff[:, :pad_x]), dim=1)
-        dmax1_xpad = torch.cat((d_max1, d_max1[:, :pad_x]), dim=1)
-        dmin1_xpad = torch.cat((d_min1, d_min1[:, :pad_x]), dim=1)
-
-        # Find active tiles containing genuine depth discontinuities
-        active_tiles: list[tuple[int, int]] = []
-        for y0 in y_starts:
-            y1 = y0 + crop_sz
-            for x0 in x_starts:
-                x1 = x0 + crop_sz
-                if int(cliff_xpad[y0:y1, x0:x1].sum().item()) >= 16:
-                    active_tiles.append((y0, x0))
+        # Select tiles containing genuine depth-gated cliffs (or their global unknown band)
+        active_tiles: list[TileSpec] = []
+        for tile in all_tiles:
+            if int(slice_circular_tile(near_out_g, tile).sum().item()) >= 64:
+                active_tiles.append(tile)
 
         if not active_tiles:
             return MattedDepthResult(
@@ -269,60 +302,70 @@ class ViTMatteRefiner:
                 stats={"enabled": True, "tiles_matted": 0, "unknown_pct": 0.0},
             )
 
-        # Accumulators over the full panorama (only updated inside unknown bands!)
+        # Accumulators over the full panorama (only updated inside unknown bands; zero *_xpad clones!)
         acc_alpha = torch.zeros((h, w), device=device, dtype=torch.float32)
         acc_fg_disp = torch.zeros((h, w), device=device, dtype=torch.float32)
         acc_bg_disp = torch.zeros((h, w), device=device, dtype=torch.float32)
         acc_fg_rgb = torch.zeros((3, h, w), device=device, dtype=torch.float32)
         acc_w = torch.zeros((h, w), device=device, dtype=torch.float32)
-        tile_w = _make_tile_weight(crop_sz, crop_sz, overlap, device)
 
+        r_loc = max(r_in, r_out) + 6
         bs = max(1, cfg.crop_batch_size)
         for b0 in range(0, len(active_tiles), bs):
-            batch_coords = active_tiles[b0 : b0 + bs]
+            batch_tiles = active_tiles[b0 : b0 + bs]
             rgb_list: list[torch.Tensor] = []
             tri_list: list[torch.Tensor] = []
             meta_list: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
-            for y0, x0 in batch_coords:
-                y1, x1 = y0 + crop_sz, x0 + crop_sz
-                c_rgb = rgb_xpad[:, y0:y1, x0:x1]
-                c_disp = disp_xpad[y0:y1, x0:x1]
-                c_cliff = cliff_xpad[y0:y1, x0:x1]
-                c_dmax1 = dmax1_xpad[y0:y1, x0:x1]
-                c_dmin1 = dmin1_xpad[y0:y1, x0:x1]
+            for tile in batch_tiles:
+                c_rgb = slice_circular_tile(rgb_hr, tile)
+                c_disp = slice_circular_tile(disp, tile)
+                c_cliff = slice_circular_tile(cliff, tile)
+                c_dmax1 = slice_circular_tile(d_max1, tile)
+                c_dmin1 = slice_circular_tile(d_min1, tile)
+                c_near_in = slice_circular_tile(near_in_g, tile)
+                c_near_out = slice_circular_tile(near_out_g, tile)
 
-                # Build STRICTLY LOCAL cliff threshold around every depth discontinuity via
-                # nearest-cliff diffusion so a close person (e.g. disp=0.70) can NEVER flip a
-                # separate midground object (e.g. pillar at disp=0.16) to background!
+                # Local cliff threshold via zero-sync Jump Flooding (Voronoi nearest-cliff)
+                # falling back to smooth push-pull ONLY far outside local cliff neighborhoods
                 thr_seed = 0.5 * (c_dmax1 + c_dmin1)
-                r_loc = max(r_in, r_out) + 6
-                thr_global = _push_pull_scalar(thr_seed, c_cliff)
-                thr_local, _ = _local_diffuse_from_mask(
-                    thr_seed, c_cliff, max_steps=r_loc + 6, fallback=thr_global
-                )
+                if bool(c_cliff.any()):
+                    thr_global = _push_pull_scalar(thr_seed, c_cliff)
+                    thr_local, _ = _jump_flood_nearest_2d(
+                        thr_seed, c_cliff, max_radius=r_loc + 6, fallback=thr_global
+                    )
+                else:
+                    # Tile only overlaps a cliff's global dilation margin from an adjacent tile
+                    d_hi_t, d_lo_t = _local_max_min_2d(c_disp, r_loc)
+                    thr_local = 0.5 * (d_hi_t + d_lo_t)
+
                 is_fg_tile = c_disp >= thr_local
 
-                # Unknown band strictly straddling actual depth cliffs: r_in into FG, r_out into BG
-                near_in = _separable_max_pool_2d(c_cliff, r_in, circular_x=False)
-                near_out = _separable_max_pool_2d(c_cliff, r_out, circular_x=False)
-                unknown = (is_fg_tile & near_in) | ((~is_fg_tile) & near_out)
+                # Unknown band using the globally dilated circular masks (zero cross-tile clipping!)
+                unknown = (is_fg_tile & c_near_in) | ((~is_fg_tile) & c_near_out)
 
-                # Thin-object core protection (e.g. bamboo pole / branch / narrow pillar):
-                # keep a 2-px eroded core as definite FG if no standard definite FG exists nearby
+                # Upper-tier foreground protection at 3-depth T-junctions (e.g. 2m pole crossing 12.5m hill):
+                # only pixels belonging to the local upper depth tier (>= 0.85 * d_hi_loc) count as
+                # `upper_def_fg` so a distant hill's cliff can NEVER suppress a thin pole's rescued core
+                # or overwrite a thin pole's disparity!
+                d_hi_loc, d_lo_loc = _local_max_min_2d(c_disp, r_loc)
                 def_fg = is_fg_tile & (~unknown)
+                upper_def_fg = def_fg & (c_disp >= 0.85 * d_hi_loc)
+
                 thin_core = _separable_erode_2d(is_fg_tile, 2, circular_x=False)
                 if bool(thin_core.any()):
-                    near_def_fg = _separable_max_pool_2d(def_fg, max(12, r_in * 2), circular_x=False)
-                    rescued_core = thin_core & (~near_def_fg)
+                    near_upper_fg = _separable_max_pool_2d(upper_def_fg, max(12, r_in * 3), circular_x=False)
+                    rescued_core = thin_core & (~near_upper_fg)
                     def_fg = def_fg | rescued_core
+                    upper_def_fg = upper_def_fg | rescued_core
                     unknown = unknown & (~rescued_core)
 
                 def_bg = (~is_fg_tile) & (~unknown)
 
-                # Ensure tile has both FG and BG anchors (degenerate safeguard)
+                # Degenerate tile safeguard
                 if not (bool(def_fg.any()) and bool(def_bg.any())):
                     def_fg = is_fg_tile & (~c_cliff)
+                    upper_def_fg = def_fg
                     def_bg = (~is_fg_tile) & (~c_cliff)
                     unknown = c_cliff
 
@@ -332,12 +375,14 @@ class ViTMatteRefiner:
                     torch.where(def_bg, torch.zeros_like(c_disp), torch.full_like(c_disp, 0.5)),
                 )
 
-                # Strictly LOCAL foreground & background disparity extrapolation across the unknown band,
-                # mathematically clamped to [d_lo_loc, d_hi_loc] so a distant closer person in the same
-                # 1024x1024 tile can NEVER bleed depth onto an unrelated midground object!
-                d_hi_loc, d_lo_loc = _local_max_min_2d(c_disp, r_loc)
-                fg_disp_f, _ = _local_diffuse_from_mask(c_disp, def_fg, max_steps=r_loc + 4, fallback=d_hi_loc)
-                bg_disp_f, _ = _local_diffuse_from_mask(c_disp, def_bg, max_steps=r_loc + 4, fallback=d_lo_loc)
+                # Zero-sync Voronoi nearest-seed extrapolation clamped strictly to [d_lo_loc, d_hi_loc]
+                fg_seed_mask = upper_def_fg if bool(upper_def_fg.any()) else def_fg
+                fg_disp_f, _ = _jump_flood_nearest_2d(
+                    c_disp, fg_seed_mask, max_radius=r_loc + 4, fallback=d_hi_loc
+                )
+                bg_disp_f, _ = _jump_flood_nearest_2d(
+                    c_disp, def_bg, max_radius=r_loc + 4, fallback=d_lo_loc
+                )
                 fg_disp_f = fg_disp_f.clamp(d_lo_loc, d_hi_loc)
                 bg_disp_f = bg_disp_f.clamp(d_lo_loc, d_hi_loc)
 
@@ -347,25 +392,24 @@ class ViTMatteRefiner:
 
             alphas_b = self.predict_batch(torch.stack(rgb_list, dim=0), torch.stack(tri_list, dim=0))
 
-            for bi, (y0, x0) in enumerate(batch_coords):
-                y1 = y0 + crop_sz
+            for bi, tile in enumerate(batch_tiles):
                 c_rgb = rgb_list[bi]
-                c_alpha = alphas_b[bi]  # [C, C] in [0, 1]
+                c_alpha = alphas_b[bi]  # [ch, cw] in [0, 1]
                 unknown, def_fg, def_bg, fg_disp_f, bg_disp_f = meta_list[bi]
 
-                # Clamp definite regions strictly to 1.0 / 0.0 outside unknown
-                c_alpha = torch.where(def_fg, torch.ones_like(c_alpha), torch.where(def_bg, torch.zeros_like(c_alpha), c_alpha))
+                c_alpha = torch.where(
+                    def_fg, torch.ones_like(c_alpha), torch.where(def_bg, torch.zeros_like(c_alpha), c_alpha)
+                )
 
-                # Strictly LOCAL regularized closed-form foreground color recovery inside semi-transparent
-                # hair/fringe (prevents cross-region color contamination e.g. hill vs sky on thin poles!):
-                # F = clamp((alpha*(I - (1-alpha)*B_bar) + lambda*F_bar) / (alpha^2 + lambda), bounds)
+                # Zero-sync local nearest-seed FG/BG color estimation + low-alpha decontamination taper
                 pure_fg_m = c_alpha >= cfg.alpha_fg_cutoff
                 pure_bg_m = c_alpha <= cfg.alpha_bg_cutoff
-                col_steps = max(r_in, r_out) + 8
+                col_rad = max(r_in, r_out) + 8
                 f_seed_m = pure_fg_m if bool(pure_fg_m.any()) else def_fg
                 b_seed_m = pure_bg_m if bool(pure_bg_m.any()) else def_bg
-                f_bar, f_ok = _local_diffuse_from_mask(c_rgb, f_seed_m, max_steps=col_steps)
-                b_bar, b_ok = _local_diffuse_from_mask(c_rgb, b_seed_m, max_steps=col_steps)
+
+                f_bar, f_ok = _jump_flood_nearest_2d(c_rgb, f_seed_m, max_radius=col_rad, smooth_result=True)
+                b_bar, b_ok = _jump_flood_nearest_2d(c_rgb, b_seed_m, max_radius=col_rad, smooth_result=True)
                 if not bool(f_ok[unknown].all()):
                     f_fb = _push_pull_fill_background(c_rgb, f_seed_m)
                     f_bar = torch.where(f_ok.unsqueeze(0), f_bar, f_fb)
@@ -375,36 +419,27 @@ class ViTMatteRefiner:
 
                 a3 = c_alpha.unsqueeze(0)
                 lam = cfg.fg_color_reg
-                f_est = ((a3 * (c_rgb - (1.0 - a3) * b_bar) + lam * f_bar) / (a3 * a3 + lam)).clamp(0.0, 1.0)
-                # Guard against bright overshoot on thin poles crossing sky/hill boundaries
-                f_lo = torch.minimum(c_rgb, f_bar) - 0.12
-                f_hi = torch.maximum(c_rgb, f_bar) + 0.12
-                f_est = f_est.clamp(f_lo.clamp(0.0, 1.0), f_hi.clamp(0.0, 1.0))
+                f_raw = ((a3 * (c_rgb - (1.0 - a3) * b_bar) + lam * f_bar) / (a3 * a3 + lam)).clamp(0.0, 1.0)
+                f_lo = (torch.minimum(c_rgb, f_bar) - 0.12).clamp(0.0, 1.0)
+                f_hi = (torch.maximum(c_rgb, f_bar) + 0.12).clamp(0.0, 1.0)
+                f_raw = f_raw.clamp(f_lo, f_hi)
+
+                # Taper color decontamination smoothly back to raw c_rgb at low alpha so faint alpha
+                # pixels (0.11..0.30) NEVER paint floating foreground-colored veils!
+                fade_span = max(0.05, cfg.decontam_fade_end - cfg.alpha_bg_cutoff)
+                w_dec = ((a3 - cfg.alpha_bg_cutoff) / fade_span).clamp(0.0, 1.0)
+                f_est = w_dec * f_raw + (1.0 - w_dec) * c_rgb
+
                 semi_m = unknown & (c_alpha > cfg.alpha_bg_cutoff) & (c_alpha < cfg.alpha_fg_cutoff)
                 c_fg_rgb = torch.where(semi_m.unsqueeze(0), f_est, c_rgb)
 
-                # Accumulate strictly inside the unknown band with smooth tile feathering
+                tile_w = make_partition_tile_weight(tile, device)
                 uw = torch.where(unknown, tile_w, torch.zeros_like(tile_w))
-                if x0 + crop_sz <= w:
-                    acc_alpha[y0:y1, x0 : x0 + crop_sz].add_(c_alpha * uw)
-                    acc_fg_disp[y0:y1, x0 : x0 + crop_sz].add_(fg_disp_f * uw)
-                    acc_bg_disp[y0:y1, x0 : x0 + crop_sz].add_(bg_disp_f * uw)
-                    acc_fg_rgb[:, y0:y1, x0 : x0 + crop_sz].add_(c_fg_rgb * uw.unsqueeze(0))
-                    acc_w[y0:y1, x0 : x0 + crop_sz].add_(uw)
-                else:
-                    fw = w - x0
-                    rw = crop_sz - fw
-                    acc_alpha[y0:y1, x0:w].add_(c_alpha[:, :fw] * uw[:, :fw])
-                    acc_fg_disp[y0:y1, x0:w].add_(fg_disp_f[:, :fw] * uw[:, :fw])
-                    acc_bg_disp[y0:y1, x0:w].add_(bg_disp_f[:, :fw] * uw[:, :fw])
-                    acc_fg_rgb[:, y0:y1, x0:w].add_(c_fg_rgb[:, :, :fw] * uw[:, :fw].unsqueeze(0))
-                    acc_w[y0:y1, x0:w].add_(uw[:, :fw])
-
-                    acc_alpha[y0:y1, 0:rw].add_(c_alpha[:, fw:] * uw[:, fw:])
-                    acc_fg_disp[y0:y1, 0:rw].add_(fg_disp_f[:, fw:] * uw[:, fw:])
-                    acc_bg_disp[y0:y1, 0:rw].add_(bg_disp_f[:, fw:] * uw[:, fw:])
-                    acc_fg_rgb[:, y0:y1, 0:rw].add_(c_fg_rgb[:, :, fw:] * uw[:, fw:].unsqueeze(0))
-                    acc_w[y0:y1, 0:rw].add_(uw[:, fw:])
+                add_circular_tile(acc_alpha, c_alpha * uw, tile)
+                add_circular_tile(acc_fg_disp, fg_disp_f * uw, tile)
+                add_circular_tile(acc_bg_disp, bg_disp_f * uw, tile)
+                add_circular_tile(acc_fg_rgb, c_fg_rgb * uw.unsqueeze(0), tile)
+                add_circular_tile(acc_w, uw, tile)
 
         in_unk = acc_w > 1e-6
         inv_w = 1.0 / acc_w.clamp_min(1e-6)
@@ -413,10 +448,6 @@ class ViTMatteRefiner:
         bg_disp_g = acc_bg_disp * inv_w
         fg_rgb_g = (acc_fg_rgb * inv_w.unsqueeze(0)).clamp(0.0, 1.0)
 
-        # Final depth, opacity, and clean RGB assignment (ZERO floating background outline!):
-        # - Inside unknown band where alpha <= alpha_bg_cutoff -> stays 100% on BACKGROUND depth, alpha=1.0
-        # - Inside unknown band where alpha >= alpha_fg_cutoff -> solid FOREGROUND depth, alpha=1.0, orig RGB
-        # - Inside unknown band where alpha in (bg_cutoff, fg_cutoff) -> FOREGROUND depth, continuous alpha, F_est
         is_matted_fg = in_unk & (matted_alpha > cfg.alpha_bg_cutoff)
         is_matted_bg = in_unk & (~is_matted_fg)
         is_semi = in_unk & (matted_alpha > cfg.alpha_bg_cutoff) & (matted_alpha < cfg.alpha_fg_cutoff)
@@ -425,7 +456,6 @@ class ViTMatteRefiner:
         out_alpha = torch.where(is_semi, matted_alpha, torch.ones_like(matted_alpha))
         out_fg_rgb = torch.where(is_semi.unsqueeze(0), fg_rgb_g, rgb_hr)
 
-        # Recompute exact 1-px refined discontinuity contour
         dm_hi, dm_lo = _circular_max_min_pool(out_disp, 1)
         out_cliff = ((dm_hi - dm_lo) > cfg.disp_jump_abs) & (((dm_hi - dm_lo) / (dm_hi + 0.05)) > cfg.disp_jump_rel)
 
@@ -437,7 +467,7 @@ class ViTMatteRefiner:
 
         stats = {
             "enabled": True,
-            "tiles_total": len(y_starts) * len(x_starts),
+            "tiles_total": len(all_tiles),
             "tiles_matted": len(active_tiles),
             "trimap_in_out_px": [r_in, r_out],
             "unknown_pct": round(100.0 * float(in_unk.float().mean().item()), 3),

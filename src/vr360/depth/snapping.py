@@ -185,6 +185,7 @@ def _bimodal_snap_level(
         out_disp[y0:y1] = torch.where(band_s, snapped_s, disp[y0:y1])
 
     # 3x3 circular median strictly inside the snapped band eliminates isolated 1-px noise specks
+    # while protecting coherent thin foreground ridges (1-2 px vertical/horizontal poles & ropes)!
     d_pad3 = _circular_pad_2d(out_disp, 1, 1)
     for y0 in range(0, h, strip_h):
         y1 = min(h, y0 + strip_h)
@@ -198,7 +199,14 @@ def _bimodal_snap_level(
             for dx in (-1, 0, 1)
         ]
         med = torch.stack(neighs, dim=0).median(dim=0).values
-        out_disp[y0:y1] = torch.where(band_s, med, out_disp[y0:y1])
+        cur_s = out_disp[y0:y1]
+        # neighs indices: 1=(up), 3=(left), 5=(right), 7=(down)
+        ridge_thr = cur_s - 0.5 * disp_jump_abs
+        vert_ridge = (neighs[1] >= ridge_thr) & (neighs[7] >= ridge_thr)
+        horiz_ridge = (neighs[3] >= ridge_thr) & (neighs[5] >= ridge_thr)
+        is_thin_fg_ridge = (cur_s > med + disp_jump_abs) & (vert_ridge | horiz_ridge)
+        clean_s = torch.where(is_thin_fg_ridge, cur_s, med)
+        out_disp[y0:y1] = torch.where(band_s, clean_s, cur_s)
 
     return out_disp, band
 
@@ -307,39 +315,66 @@ def snap_depth_edges(
             fg_rgb_clean=rgb_hr,
         )
 
-    # Coarse-to-fine 2x pyramid starting near native model width (max 2x jump per level)
+    # True coarse-to-fine 2x pyramid starting at native model width `w_lr` (never downsampling below
+    # `w_lr` and never collapsing `3072 -> 8192` into a single fine pass!).
     _, w_lr = disp_lr.shape
-    cur_w = min(w_hr, max(w_lr * 2, w_hr // 8))
     widths: list[int] = []
-    tmp_w = w_hr
-    while tmp_w >= cur_w and tmp_w >= 256:
-        widths.append(tmp_w)
-        if tmp_w == w_lr or tmp_w // 2 < max(128, w_lr):
-            break
-        tmp_w //= 2
+    if w_lr < w_hr:
+        lw = max(256, w_lr)
+        while lw < w_hr:
+            widths.append(lw)
+            nxt = lw * 2
+            # Avoid a redundant near-full-res penultimate level (e.g. 6144 before 8192 is great, 7500 isn't)
+            if nxt >= int(w_hr * 0.88):
+                break
+            lw = nxt
+    widths.append(w_hr)
     widths = sorted(set(widths))
 
     levels: list[tuple[int, int, int, int, bool]] = []
     for idx, lw in enumerate(widths):
-        lh = max(1, round(h_hr * (lw / float(w_hr))))
+        lh = h_hr if lw == w_hr else max(1, round(h_hr * (lw / float(w_hr))))
         if idx == 0:
-            # Coarsest level: 2 silhouette-anchored passes collapse soft ramps without eroding FG interior
-            levels.append((lh, lw, 3, 2, True))
-        elif idx < len(widths) - 1:
-            levels.append((lh, lw, 2, 1, False))
+            # Coarsest native level: 2 silhouette-anchored r=5 passes collapse 10-20px multi-view ramps
+            levels.append((lh, lw, 5 if lw <= 3200 else 4, 2, True))
         else:
-            levels.append((h_hr, w_hr, 2, 1, False))
+            levels.append((lh, lw, 3, 1, False))
 
     curr_disp = disp_lr
     for idx, (lh, lw, rad, n_passes, restrict_ramp) in enumerate(levels):
-        up_mode = "bilinear" if idx == 0 else "nearest"
         if curr_disp.shape != (lh, lw):
-            curr_disp = F.interpolate(
-                curr_disp.unsqueeze(0).unsqueeze(0),
-                size=(lh, lw),
-                mode=up_mode,
-                align_corners=False if up_mode == "bilinear" else None,
-            ).squeeze(0).squeeze(0)
+            if idx == 0:
+                curr_disp = F.interpolate(
+                    curr_disp.unsqueeze(0).unsqueeze(0),
+                    size=(lh, lw),
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(0).squeeze(0)
+            else:
+                # Discontinuity-aware hybrid upsampling: smooth bilinear everywhere on floors/walls/faces
+                # (zero 2x2 nearest-neighbor staircases at 10K/12K!) and crisp nearest strictly within
+                # 2 px of snapped occlusion cliffs!
+                d_max_p, d_min_p = _circular_max_min_pool(curr_disp, 1)
+                sp_p = d_max_p - d_min_p
+                jump_p = (sp_p > cfg.disp_jump_abs) & ((sp_p / (d_max_p + 0.05)) > cfg.disp_jump_rel)
+                jump_p = F.max_pool2d(
+                    _circular_pad_2d(jump_p.float()[None, None], 1, 1), kernel_size=3, stride=1
+                ).squeeze(0).squeeze(0) > 0.5
+                jump_up = (
+                    F.interpolate(jump_p.float()[None, None], size=(lh, lw), mode="nearest").squeeze(0).squeeze(0) > 0.5
+                )
+                d_bilin = F.interpolate(
+                    curr_disp.unsqueeze(0).unsqueeze(0),
+                    size=(lh, lw),
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(0).squeeze(0)
+                d_near = F.interpolate(
+                    curr_disp.unsqueeze(0).unsqueeze(0),
+                    size=(lh, lw),
+                    mode="nearest",
+                ).squeeze(0).squeeze(0)
+                curr_disp = torch.where(jump_up, d_near, d_bilin)
 
         if (lh, lw) == (h_hr, w_hr):
             rgb_lvl = rgb_hr
