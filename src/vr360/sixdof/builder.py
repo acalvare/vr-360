@@ -254,11 +254,24 @@ def build_sixdof_ldi(
     device = fg_rgb.device
 
     d0_raw = radial_m.to(device=device, dtype=torch.float32)
-    d0 = torch.where(
+    # Apply C1 soft-knee near comfort floor (linear >= 1.75 m, smoothly easing close-ups to >= min_depth_m)
+    # so close hands/tables/diners never trigger Quest 3 binocular eye strain.
+    d_fin = torch.where(
         torch.isinf(d0_raw) | (d0_raw >= cfg.sky_depth_m),
         torch.full_like(d0_raw, cfg.sky_depth_m),
-        d0_raw.clamp(cfg.min_depth_m, cfg.sky_depth_m),
+        d0_raw.clamp(0.15, cfg.sky_depth_m),
     )
+    disp_raw = 1.0 / d_fin
+    disp_knee = 1.0 / max(cfg.comfort_knee_start_m, cfg.min_depth_m + 0.05)
+    disp_max = 1.0 / cfg.min_depth_m
+    headroom = max(disp_max - disp_knee, 1e-4)
+    excess = (disp_raw - disp_knee).clamp_min(0.0)
+    disp_comfort = torch.where(
+        disp_raw <= disp_knee,
+        disp_raw,
+        disp_knee + headroom * torch.tanh(excess / headroom),
+    )
+    d0 = (1.0 / disp_comfort.clamp_min(1.0 / cfg.sky_depth_m)).clamp(cfg.min_depth_m, cfg.sky_depth_m)
     disp0 = 1.0 / d0
 
     if boundary_alpha is None:

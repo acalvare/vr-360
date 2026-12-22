@@ -14,24 +14,25 @@ class SixDoFConfig:
     tex_height: int = 4096
     allow_upscale: bool = False
 
-    # Spherical displacement mesh grid resolutions (rendered natively at 90 FPS on Quest 3 WebXR)
-    fg_mesh_width: int = 1024
-    fg_mesh_height: int = 512
-    bg_mesh_width: int = 512
-    bg_mesh_height: int = 256
+    # Spherical displacement mesh grid resolutions (sharp & smooth at 72-90 FPS on Quest 3 WebXR)
+    fg_mesh_width: int = 1536
+    fg_mesh_height: int = 768
+    bg_mesh_width: int = 768
+    bg_mesh_height: int = 384
 
     # Physical 6DoF head-box movement budget (meters from capture center in X, Y, and Z)
-    head_box_m: float = 0.25  # ~10 inches isotropic reveal margin left/right/up/down
+    head_box_m: float = 0.22  # ~9 inches isotropic reveal margin left/right/up/down
     vignette_start_m: float = 0.35  # Gentle comfort fade begins past ~14 inches
     vignette_end_m: float = 0.55  # Full fade past ~22 inches
 
-    # Metric 3D shell depth bounds (meters)
-    min_depth_m: float = 0.45
+    # Metric 3D shell depth bounds with C1 Quest 3 eye-comfort near knee (matches validated 3DoF comfort)
+    comfort_knee_start_m: float = 1.75  # Linear metric depth above 1.75 m
+    min_depth_m: float = 0.95  # Asymptotic comfortable near ceiling (~0.95 m prevents Quest 3 eye strain)
     sky_depth_m: float = 60.0
 
     # Discontinuity & skirt tuning
     disp_jump_thresh: float = 0.05  # Minimum disparity jump (1/m) for occlusion cliffs
-    cliff_log_thresh: float = 0.16  # Minimum log-depth jump to drop stretched triangles
+    cliff_log_thresh: float = 0.24  # Drops real occlusion cliffs without tearing slanted faces/shoulders
     skirt_cells: int = 2  # Outward foreground-depth skirt cells so 8K alpha cuts silhouettes cleanly
 
     # Encoding settings

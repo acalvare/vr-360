@@ -378,6 +378,12 @@ async function loadTexture(gl, url, { maxTexSize, isAlpha = false }) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
+  const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+  if (aniso) {
+    const maxAniso = Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 4);
+    gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+  }
+
   if (isAlpha) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, bitmap);
   } else {
@@ -992,7 +998,11 @@ class SixDoFApp {
 
       session.addEventListener("squeeze", () => this.recenterXR());
 
-      const glLayer = new XRWebGLLayer(session, this.gl, { framebufferScaleFactor: 1.0 });
+      const nativeScale =
+        typeof XRWebGLLayer.getNativeFramebufferScaleFactor === "function"
+          ? clamp(XRWebGLLayer.getNativeFramebufferScaleFactor(session), 1.0, 1.5)
+          : 1.0;
+      const glLayer = new XRWebGLLayer(session, this.gl, { framebufferScaleFactor: nativeScale });
       session.updateRenderState({ baseLayer: glLayer, depthNear: 0.08, depthFar: 150.0 });
       this.xrRefSpace = await session.requestReferenceSpace("local");
 
