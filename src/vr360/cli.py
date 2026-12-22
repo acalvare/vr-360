@@ -58,16 +58,21 @@ def _resolve_horizon_pose(
     pitch_override_deg: float | None = None,
 ) -> tuple[float, float]:
     """Read XMP-GPano pose roll/pitch (degrees) before stripping, applying explicit CLI overrides."""
+
+    def _safe_float(val: Any) -> float:
+        try:
+            return float(val) if val not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
     roll_deg = roll_override_deg
     pitch_deg = pitch_override_deg
     if roll_deg is None or pitch_deg is None:
         meta = read_metadata(jpg_path, session=et)
         if roll_deg is None:
-            raw_r = meta.get("XMP-GPano:PoseRollDegrees", 0.0)
-            roll_deg = float(raw_r) if raw_r is not None else 0.0
+            roll_deg = _safe_float(meta.get("XMP-GPano:PoseRollDegrees", 0.0))
         if pitch_deg is None:
-            raw_p = meta.get("XMP-GPano:PosePitchDegrees", 0.0)
-            pitch_deg = float(raw_p) if raw_p is not None else 0.0
+            pitch_deg = _safe_float(meta.get("XMP-GPano:PosePitchDegrees", 0.0))
     return float(roll_deg or 0.0), float(pitch_deg or 0.0)
 
 
@@ -76,6 +81,80 @@ def _maybe_level_erp(rgb: torch.Tensor, roll_deg: float, pitch_deg: float) -> to
     if abs(roll_deg) < 0.1 and abs(pitch_deg) < 0.1:
         return rgb
     return rotate_erp_horizon(rgb, roll_rad=math.radians(roll_deg), pitch_rad=math.radians(pitch_deg))
+
+
+_STEREO_OUTPUT_SUFFIXES = ("_tb_360", "_360_tb", "_3dv")
+
+
+def _resolve_work_dimensions(
+    src_w: int,
+    src_h: int,
+    *,
+    max_width: int,
+    max_height: int,
+    allow_upscale: bool = False,
+) -> tuple[int, int]:
+    """Choose working 2:1 per-eye (width, height) for any Insta360 camera (X2/X3/X4/X5/X6).
+
+    - High-res exports (X6 120 MP `15520x7760`, X3/X4/X5 72 MP `11968x5984`) downsample cleanly
+      to `(max_width, max_height)` (default 10K `10240x5120` -> `10240x10240` Over-Under).
+    - Lower-res exports (X2 `6080x3040`, X3/X5 18 MP `5952x2976`) stay at their native 2:1
+      resolution (rounded down to a multiple of 16 so height is a multiple of 8) unless
+      `allow_upscale=True`, avoiding blurry upscaling and wasted GPU/headset memory!
+    """
+    if max_width != 2 * max_height:
+        raise ValueError(f"Target per-eye dimensions must be 2:1, got {max_width}x{max_height}")
+    if allow_upscale or src_w >= max_width:
+        return max_width, max_height
+    # Round down to nearest multiple of 16 (ensuring h = w // 2 is a multiple of 8 -> divisible by 4)
+    w = max(512, (src_w // 16) * 16)
+    return w, w // 2
+
+
+def _discover_erp_jpgs(
+    input_dir: Path,
+    *,
+    recursive: bool = True,
+) -> tuple[list[tuple[Path, int, int]], list[tuple[Path, str]]]:
+    """Discover valid 2:1 equirectangular JPGs (supporting X2/X3/X4/X5/X6) and list skipped files.
+
+    Uses fast JPEG header inspection (<0.1 ms/file) to cleanly skip flat non-2:1 photos,
+    already-converted stereo outputs (`*_TB_360.jpg`, `*_360_TB.jpg`, `*_3dv.jpg`), and
+    Windows Zone.Identifier sidecars without aborting a batch.
+    """
+    it = input_dir.rglob("*") if recursive else input_dir.iterdir()
+    all_files = sorted(p for p in it if p.is_file() and ":Zone.Identifier" not in p.name)
+    candidates = [p for p in all_files if p.suffix.lower() in (".jpg", ".jpeg")]
+    insp_files = [p for p in all_files if p.suffix.lower() == ".insp"]
+
+    tj = get_turbojpeg()
+    valid: list[tuple[Path, int, int]] = []
+    skipped: list[tuple[Path, str]] = [
+        (p, "raw Insta360 .insp file (export as 2:1 stitched JPG in Insta360 Studio first)")
+        for p in insp_files
+    ]
+    for p in candidates:
+        stem_low = p.stem.lower()
+        if any(stem_low.endswith(suf) for suf in _STEREO_OUTPUT_SUFFIXES):
+            skipped.append((p, "already a stereo output"))
+            continue
+        try:
+            # Read only the first 64 KB (more than enough for JPEG SOF header!)
+            with p.open("rb") as f:
+                head = f.read(65536)
+            src_w, src_h, _, _ = tj.decode_header(head)
+        except Exception:
+            try:
+                src_w, src_h, _, _ = tj.decode_header(p.read_bytes())
+            except Exception as exc:
+                skipped.append((p, f"unreadable JPEG header ({exc})"))
+                continue
+        aspect = src_w / float(max(src_h, 1))
+        if abs(aspect - 2.0) > 0.02:
+            skipped.append((p, f"not 2:1 360° equirectangular ({src_w}x{src_h})"))
+            continue
+        valid.append((p, int(src_w), int(src_h)))
+    return valid, skipped
 
 
 def _list_input_jpgs(input_dir: Path) -> list[Path]:
@@ -132,7 +211,7 @@ def _focus_crops_for_photo(stem: str, w: int, h: int) -> list[tuple[str, int, in
 
 @click.group()
 def main() -> None:
-    """vr360: Insta360 X6 to Meta Quest 3 Stereoscopic 3D 360° ODS Pipeline."""
+    """vr360: Insta360 (X2/X3/X4/X5/X6) to Meta Quest 3 Stereoscopic 3D 360° Pipeline."""
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
@@ -366,12 +445,16 @@ def _run_m1_m3_for_photo(
     matting_refiner: ViTMatteRefiner | None = None,
     save_cache: bool = False,
     preserve_original_icc: bool = False,
+    out_jpg_path: Path | None = None,
+    write_diagnostics: bool = True,
+    diag_dir: Path | None = None,
 ) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]:
     """Execute M1 (calibration + snapping + ViTMatte) + M3 (LDI + LaMa + grain + render + encode)."""
     device = src_rgb.device
     stem = jpg_path.stem
-    diag_dir = output_dir / "diagnostics"
-    diag_dir.mkdir(parents=True, exist_ok=True)
+    eff_diag_dir = diag_dir if diag_dir is not None else (output_dir / "diagnostics")
+    if write_diagnostics:
+        eff_diag_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. M1 Metric scale calibration + sky->inf + nadir->ground + seam continuity
     t0 = time.perf_counter()
@@ -466,10 +549,11 @@ def _run_m1_m3_for_photo(
         torch.cuda.synchronize()
     t_render = time.perf_counter() - t0
 
-    # 7. Stack 8192x8192 Over-Under Baseline JPEG (`*_TB_360.jpg`) + allow-listed EXIF (GPano stripped)
+    # 7. Stack Over-Under Baseline JPEG (`*_TB_360.jpg`) + allow-listed EXIF (GPano stripped)
     t0 = time.perf_counter()
     tb_u8 = stack_top_bottom(rendered.left_rgb, rendered.right_rgb)
-    out_jpg = output_dir / f"{stem}{io_cfg.output_suffix}"
+    out_jpg = out_jpg_path if out_jpg_path is not None else (output_dir / f"{stem}{io_cfg.output_suffix}")
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
     encode_tb_jpeg(tb_u8, out_jpg, quality=io_cfg.jpeg_quality)
     copy_allowlisted_metadata(
         jpg_path,
@@ -515,29 +599,33 @@ def _run_m1_m3_for_photo(
             },
         )
 
-    sheet_path = diag_dir / f"{stem}_contact_sheet.png"
-    render_contact_sheet(
-        title=f"{stem} [{model_name.upper()}]",
-        src_rgb=src_rgb,
-        depth_m=eff_radial,
-        left_rgb=rendered.left_rgb,
-        right_rgb=rendered.right_rgb,
-        left_disocc=rendered.left_disocclusion,
-        right_disocc=rendered.right_disocclusion,
-        shift_px=rendered.shift_px,
-        out_path=sheet_path,
-        stats={"runtime_s": total_photo_s},
-        stage_label=f"M1+M3 ({model_name.upper()}{'+ViTMatte' if matte_stats.get('enabled') else ''})",
-        ldi_bg_rgb=ldi.bg_rgb,
-        ldi_hole_mask=ldi.hole_mask,
-    )
+    sheet_path: Path | None = None
+    if write_diagnostics:
+        sheet_path = eff_diag_dir / f"{stem}_contact_sheet.png"
+        render_contact_sheet(
+            title=f"{stem} [{model_name.upper()}]",
+            src_rgb=src_rgb,
+            depth_m=eff_radial,
+            left_rgb=rendered.left_rgb,
+            right_rgb=rendered.right_rgb,
+            left_disocc=rendered.left_disocclusion,
+            right_disocc=rendered.right_disocclusion,
+            shift_px=rendered.shift_px,
+            out_path=sheet_path,
+            stats={"runtime_s": total_photo_s},
+            stage_label=f"M1+M3 ({model_name.upper()}{'+ViTMatte' if matte_stats.get('enabled') else ''})",
+            ldi_bg_rgb=ldi.bg_rgb,
+            ldi_hole_mask=ldi.hole_mask,
+        )
 
     telemetry = {
         "photo_stem": stem,
         "model": model_name,
+        "work_resolution": [io_cfg.work_width, io_cfg.work_height],
+        "output_resolution": [io_cfg.work_width, io_cfg.work_height * 2],
         "output_jpg": str(out_jpg),
         "output_size_mb": round(out_jpg.stat().st_size / (1024 * 1024), 2),
-        "contact_sheet": str(sheet_path),
+        "contact_sheet": str(sheet_path) if sheet_path is not None else None,
         "scale_telemetry": cal.telemetry,
         "comfort": comfort_info,
         "matting": matte_stats,
@@ -572,7 +660,7 @@ def _run_m1_m3_for_photo(
 @click.option(
     "--output-dir",
     type=click.Path(path_type=Path),
-    default=Path("output/m3_moge2"),
+    default=Path("output/final_10k"),
     show_default=True,
 )
 @click.option(
@@ -581,10 +669,29 @@ def _run_m1_m3_for_photo(
     default=Path("cache"),
     show_default=True,
 )
-@click.option("--width", type=int, default=8192, show_default=True)
-@click.option("--height", type=int, default=4096, show_default=True)
+@click.option("--width", type=int, default=10240, show_default=True, help="Max per-eye ERP width (10240 -> 10K TB).")
+@click.option(
+    "--height",
+    type=int,
+    default=None,
+    help="Max per-eye ERP height (defaults to width // 2).",
+)
+@click.option(
+    "--allow-upscale",
+    is_flag=True,
+    default=False,
+    help="Upscale lower-res X2/X3/X5 18MP photos to --width/--height (default: keep native 2:1 resolution).",
+)
 @click.option("--quality", type=int, default=95, show_default=True)
-@click.option("--strip-gps", is_flag=True, default=False)
+@click.option("--strip-gps", is_flag=True, default=False, help="Strip GPS coordinates from exported JPEGs.")
+@click.option("--recursive/--no-recursive", default=True, show_default=True, help="Mirror nested input subfolders.")
+@click.option("--resume/--overwrite", default=True, show_default=True, help="Skip photos that already exist in output.")
+@click.option(
+    "--diagnostics/--no-diagnostics",
+    default=False,
+    show_default=True,
+    help="Write PNG contact sheets & JSON report into output/diagnostics/.",
+)
 @click.option("--force-depth", is_flag=True, default=False, help="Ignore cached depth and re-run depth model.")
 @click.option("--matte/--no-matte", default=True, show_default=True, help="Run ViTMatte hair/edge alpha matting.")
 @click.option("--save-ldi-cache/--no-ldi-cache", default=False, show_default=True, help="Save compact 2-layer LDI cache.")
@@ -598,9 +705,13 @@ def convert(
     output_dir: Path,
     cache_dir: Path,
     width: int,
-    height: int,
+    height: int | None,
+    allow_upscale: bool,
     quality: int,
     strip_gps: bool,
+    recursive: bool,
+    resume: bool,
+    diagnostics: bool,
     force_depth: bool,
     matte: bool,
     save_ldi_cache: bool,
@@ -609,46 +720,83 @@ def convert(
     photo: str,
     limit: int,
 ) -> None:
-    """Run full M1+M3 pipeline (metric scale + bimodal snapping + ViTMatte + 2-layer LDI + LaMa)."""
-    jpgs = _list_input_jpgs(input_dir)
+    """Convert Insta360 X2/X3/X4/X5/X6 2:1 360° JPG libraries into Quest 3 Over-Under 3D JPGs."""
+    eff_height = width // 2 if height is None else height
+    if width < 512 or width != 2 * eff_height:
+        raise click.ClickException(
+            f"Target per-eye dimensions must be 2:1 with width >= 512, got {width}x{eff_height}"
+        )
+
+    discovered, skipped_files = _discover_erp_jpgs(input_dir, recursive=recursive)
+    for sp, reason in skipped_files:
+        click.echo(f"  [skip] {sp.relative_to(input_dir)}: {reason}")
+
     if photo:
-        jpgs = [p for p in jpgs if photo in p.name]
+        discovered = [(p, sw, sh) for p, sw, sh in discovered if photo in str(p.relative_to(input_dir))]
     if limit > 0:
-        jpgs = jpgs[:limit]
-    if not jpgs:
-        raise click.ClickException(f"No matching input JPGs found in {input_dir}")
+        discovered = discovered[:limit]
+    if not discovered:
+        raise click.ClickException(f"No matching 2:1 equirectangular JPGs found in {input_dir}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    base_io_cfg = IOConfig(
+        work_width=width,
+        work_height=eff_height,
+        allow_upscale=allow_upscale,
+        jpeg_quality=quality,
+        strip_gps=strip_gps,
+    )
+
+    # Resolve mirrored output paths and skip already-converted photos when --resume is active
+    todo: list[tuple[Path, Path, int, int, int, int]] = []
+    skipped_existing = 0
+    for p, src_w, src_h in discovered:
+        rel_parent = p.relative_to(input_dir).parent
+        out_jpg = output_dir / rel_parent / f"{p.stem}{base_io_cfg.output_suffix}"
+        if resume and out_jpg.exists() and out_jpg.stat().st_size > 0:
+            skipped_existing += 1
+            continue
+        work_w, work_h = _resolve_work_dimensions(
+            src_w, src_h, max_width=width, max_height=eff_height, allow_upscale=allow_upscale
+        )
+        todo.append((p, out_jpg, src_w, src_h, work_w, work_h))
+
+    if skipped_existing > 0:
+        click.echo(f"Skipping {skipped_existing} already-converted photo(s) (--resume). Use --overwrite to re-render.")
+    if not todo:
+        click.echo("All matching 360° photos are already converted!")
+        return
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     comfort_cfg = ComfortConfig()
     scale_cfg = ScaleConfig()
     snap_cfg = SnappingConfig()
     matte_cfg = MattingConfig(enabled=matte)
     ldi_cfg = LDIConfig()
-    io_cfg = IOConfig(work_width=width, work_height=height, jpeg_quality=quality, strip_gps=strip_gps)
     depth_cfg: Any = BaselineDepthConfig() if model == "da2" else MoGe2Config()
 
     # Resolve per-photo horizon pose & config-hashed depth cache keys
-    poses: dict[str, tuple[float, float]] = {}
-    depth_keys: dict[str, str] = {}
-    moge_keys: dict[str, str] = {}
+    poses: dict[Path, tuple[float, float]] = {}
+    depth_keys: dict[Path, str] = {}
+    moge_keys: dict[Path, str] = {}
     moge_cfg_ref = MoGe2Config()
     with ExifToolSession() as et_pose:
-        for p in jpgs:
+        for p, _, _, _, _, _ in todo:
             r_deg, p_deg = _resolve_horizon_pose(
                 p, et=et_pose, roll_override_deg=roll_deg, pitch_override_deg=pitch_deg
             )
-            poses[p.stem] = (r_deg, p_deg)
+            poses[p] = (r_deg, p_deg)
             pose_extra = {"roll": round(r_deg, 2), "pitch": round(p_deg, 2)}
-            depth_keys[p.stem] = compute_depth_cache_key(depth_cfg, p, extra=pose_extra)
-            moge_keys[p.stem] = compute_depth_cache_key(moge_cfg_ref, p, extra=pose_extra)
+            depth_keys[p] = compute_depth_cache_key(depth_cfg, p, extra=pose_extra)
+            moge_keys[p] = compute_depth_cache_key(moge_cfg_ref, p, extra=pose_extra)
 
     # Stage 1 (stage-by-stage batching): compute & cache depth for all photos lacking cache
-    depth_times: dict[str, float] = {}
+    depth_times: dict[Path, float] = {}
     need_depth = [
-        p
-        for p in jpgs
-        if force_depth or load_depth_cache(cache_dir, p.stem, model, cache_key=depth_keys[p.stem], device="cpu") is None
+        item
+        for item in todo
+        if force_depth
+        or load_depth_cache(cache_dir, item[0].stem, model, cache_key=depth_keys[item[0]], device="cpu") is None
     ]
     preloaded_single: tuple[Path, torch.Tensor, dict[str, Any], float] | None = None
     if need_depth:
@@ -656,31 +804,35 @@ def convert(
             from vr360.depth.models import DA2DepthEstimator
 
             est: Any = DA2DepthEstimator(config=depth_cfg, device=device)
-            depth_in_w, depth_in_h = 2048, 1024
+            max_depth_in_w = 2048
         else:
             from vr360.depth.moge2 import MoGe2DepthEstimator
 
             est = MoGe2DepthEstimator(config=depth_cfg, device=device)
-            # 3840x1920 hits libjpeg-turbo's fast 1/4 SIMD IDCT (3880x1940) on 120 MP X6 JPGs
-            # while still supplying >1:1 native pixels to 1024x1024 95°-FOV tangent views!
-            depth_in_w, depth_in_h = 3840, 1920
+            # 3840x1920 hits libjpeg-turbo's fast 1/4 SIMD IDCT on 120 MP X6 JPGs
+            # and supplies crisp >1:1 pixels for X2/X3/X4/X5/X6 1024x1024 equatorial views!
+            max_depth_in_w = 3840
         click.echo(f"[Stage 1] Loading {model.upper()} on {device} for {len(need_depth)} photos...")
         est.load()
-        for idx, p in enumerate(need_depth, start=1):
-            r_deg, p_deg = poses[p.stem]
-            if len(jpgs) == 1:
-                # Single-photo run: decode ONCE at full working resolution and reuse in Stage 2+3!
+        for idx, (p, _, _, _, work_w, work_h) in enumerate(need_depth, start=1):
+            r_deg, p_deg = poses[p]
+            depth_in_w = min(max_depth_in_w, work_w)
+            depth_in_h = depth_in_w // 2
+            if len(todo) == 1:
                 t_dec0 = time.perf_counter()
-                src_full, dec_info = decode_erp_jpeg(p, target_width=width, target_height=height, device=device)
+                src_full, dec_info = decode_erp_jpeg(p, target_width=work_w, target_height=work_h, device=device)
                 src_full = _maybe_level_erp(src_full, r_deg, p_deg)
                 t_dec = time.perf_counter() - t_dec0
-                src_lr = F.interpolate(
-                    src_full.unsqueeze(0),
-                    size=(depth_in_h, depth_in_w),
-                    mode="bilinear",
-                    align_corners=False,
-                    antialias=True,
-                ).squeeze(0)
+                if (work_h, work_w) != (depth_in_h, depth_in_w):
+                    src_lr = F.interpolate(
+                        src_full.unsqueeze(0),
+                        size=(depth_in_h, depth_in_w),
+                        mode="bilinear",
+                        align_corners=False,
+                        antialias=True,
+                    ).squeeze(0)
+                else:
+                    src_lr = src_full
                 preloaded_single = (p, src_full, dec_info, t_dec)
             else:
                 src_lr, _ = decode_erp_jpeg(p, target_width=depth_in_w, target_height=depth_in_h, device=device)
@@ -690,12 +842,12 @@ def convert(
             if device.type == "cuda":
                 torch.cuda.synchronize()
             dt = time.perf_counter() - t0
-            depth_times[p.stem] = dt
+            depth_times[p] = dt
             save_depth_cache(
                 cache_dir,
                 p.stem,
                 pred,
-                cache_key=depth_keys[p.stem],
+                cache_key=depth_keys[p],
                 extra_meta={"depth_time_s": round(dt, 3)},
             )
             click.echo(f"  [{idx}/{len(need_depth)}] {model.upper()} depth {p.name}: {dt:.2f}s")
@@ -704,13 +856,12 @@ def convert(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    # Load cached depth times for pre-cached photos
-    for p in jpgs:
-        if p.stem not in depth_times:
-            _, jp = depth_cache_paths(cache_dir, p.stem, model, cache_key=depth_keys[p.stem])
-            depth_times[p.stem] = float(json.loads(jp.read_text()).get("depth_time_s", 0.0)) if jp.exists() else 0.0
+    for p, _, _, _, _, _ in todo:
+        if p not in depth_times:
+            _, jp = depth_cache_paths(cache_dir, p.stem, model, cache_key=depth_keys[p])
+            depth_times[p] = float(json.loads(jp.read_text()).get("depth_time_s", 0.0)) if jp.exists() else 0.0
 
-    # Stage 2+3: load BigLaMa (+ ViTMatte) ONCE and run snapping + matting + LDI + LaMa + render + encode
+    # Stage 2+3: load BigLaMa (+ ViTMatte) ONCE and process every photo (supporting mixed X2/X3/X5/X6 sizes!)
     click.echo(f"[Stage 2+3] Loading BigLaMa{' + ViTMatte' if matte else ''} on {device}...")
     lama = BigLaMaInpainter(repo_id=ldi_cfg.lama_repo_id, filename=ldi_cfg.lama_filename, device=device)
     lama.load()
@@ -718,30 +869,42 @@ def convert(
     if matte:
         matting_refiner = ViTMatteRefiner(config=matte_cfg, device=device)
         matting_refiner.load()
-    _, phi_hr = erp_angles(height, width, device=device, dtype=torch.float32)
 
+    phi_cache: dict[tuple[int, int], torch.Tensor] = {}
     sheets: list[Path] = []
     rows: list[dict[str, Any]] = []
+    diag_root = output_dir / "diagnostics"
     with ExifToolSession() as et:
-        for idx, p in enumerate(jpgs, start=1):
+        for idx, (p, out_jpg, src_w, src_h, work_w, work_h) in enumerate(todo, start=1):
+            if (work_h, work_w) not in phi_cache:
+                _, phi_cache[(work_h, work_w)] = erp_angles(work_h, work_w, device=device, dtype=torch.float32)
+            phi_hr = phi_cache[(work_h, work_w)]
+
             if preloaded_single is not None and preloaded_single[0] == p:
                 _, src_rgb, dec_info, t_dec = preloaded_single
                 preloaded_single = None
             else:
-                r_deg, p_deg = poses[p.stem]
+                r_deg, p_deg = poses[p]
                 t_dec0 = time.perf_counter()
-                src_rgb, dec_info = decode_erp_jpeg(p, target_width=width, target_height=height, device=device)
+                src_rgb, dec_info = decode_erp_jpeg(p, target_width=work_w, target_height=work_h, device=device)
                 src_rgb = _maybe_level_erp(src_rgb, r_deg, p_deg)
                 t_dec = time.perf_counter() - t_dec0
 
-            raw_pred = load_depth_cache(cache_dir, p.stem, model, cache_key=depth_keys[p.stem], device=device)
+            raw_pred = load_depth_cache(cache_dir, p.stem, model, cache_key=depth_keys[p], device=device)
             assert raw_pred is not None
             moge_ref = (
-                load_depth_cache(cache_dir, p.stem, "moge2", cache_key=moge_keys[p.stem], device=device)
+                load_depth_cache(cache_dir, p.stem, "moge2", cache_key=moge_keys[p], device=device)
                 if model == "da2"
                 else None
             )
-            dt = depth_times.get(p.stem, 0.0)
+            dt = depth_times.get(p, 0.0)
+            photo_io_cfg = IOConfig(
+                work_width=work_w,
+                work_height=work_h,
+                allow_upscale=allow_upscale,
+                jpeg_quality=quality,
+                strip_gps=strip_gps,
+            )
 
             tel, snap_d, l_rgb, r_rgb = _run_m1_m3_for_photo(
                 jpg_path=p,
@@ -758,19 +921,24 @@ def convert(
                 scale_cfg=scale_cfg,
                 snap_cfg=snap_cfg,
                 ldi_cfg=ldi_cfg,
-                io_cfg=io_cfg,
+                io_cfg=photo_io_cfg,
                 depth_time_s=dt,
                 decode_time_s=t_dec,
                 matting_refiner=matting_refiner,
                 save_cache=save_ldi_cache,
                 preserve_original_icc=not bool(dec_info.get("is_srgb", True)),
+                out_jpg_path=out_jpg,
+                write_diagnostics=diagnostics,
+                diag_dir=diag_root / p.relative_to(input_dir).parent if diagnostics else None,
             )
             rows.append(tel)
-            sheets.append(Path(tel["contact_sheet"]))
+            if tel["contact_sheet"]:
+                sheets.append(Path(tel["contact_sheet"]))
             tm = tel["timings_s"]
+            res_tag = f"{work_w}x{work_h * 2}" + (" (native)" if src_w < width and not allow_upscale else "")
             click.echo(
-                f"  [{idx}/{len(jpgs)}] {p.name} -> {Path(tel['output_jpg']).name} "
-                f"total={tm['total_photo']:.2f}s (depth={tm['depth']:.2f}s snap={tm['snap']:.2f}s "
+                f"  [{idx}/{len(todo)}] {p.relative_to(input_dir)} -> {out_jpg.relative_to(output_dir)} "
+                f"[{res_tag}] total={tm['total_photo']:.2f}s (depth={tm['depth']:.2f}s snap={tm['snap']:.2f}s "
                 f"matte={tm['matte']:.2f}s ldi={tm['ldi_build']:.2f}s lama={tm['inpaint_lama']:.2f}s "
                 f"render={tm['render_ldi']:.2f}s enc={tm['encode_exif']:.2f}s) | "
                 f"max_shift={tel['max_shift_px']:.1f}px"
@@ -779,10 +947,11 @@ def convert(
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-    diag_dir = output_dir / "diagnostics"
-    if len(sheets) > 1:
-        render_gallery_overview(sheets, diag_dir / f"m3_{model}_gallery_overview.png")
-    (diag_dir / f"m3_{model}_report.json").write_text(json.dumps(rows, indent=2))
+    if diagnostics:
+        diag_root.mkdir(parents=True, exist_ok=True)
+        if len(sheets) > 1:
+            render_gallery_overview(sheets, diag_root / f"m3_{model}_gallery_overview.png")
+        (diag_root / f"m3_{model}_report.json").write_text(json.dumps(rows, indent=2))
 
 
 @main.command()

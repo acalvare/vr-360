@@ -80,10 +80,11 @@ class MattingConfig:
 
 @dataclass(frozen=True)
 class IOConfig:
-    """I/O, resolution, and metadata configuration (PLAN.md §4)."""
+    """I/O, resolution, and metadata configuration (PLAN.md §4 + Quest 3 10K validation)."""
 
-    work_width: int = 8192
-    work_height: int = 4096
+    work_width: int = 10240  # Max per-eye width (10240x10240 Over-Under; Quest 3 Skybox sweet spot)
+    work_height: int = 5120
+    allow_upscale: bool = False  # Never artificially upscale lower-res X2/X3/X5 18MP exports past native
     jpeg_quality: int = 95
     output_suffix: str = "_TB_360.jpg"
     strip_gps: bool = False

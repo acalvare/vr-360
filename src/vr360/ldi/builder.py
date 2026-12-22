@@ -246,7 +246,7 @@ def build_source_ldi(
     # Identify deep foreground occluder interiors via 2D (horizontal + vertical) flood-fill at 1/4 res
     # (used by renderer.py to pin deep foreground Layer-1 interiors cleanly; inpaint.py now builds
     # its own exact full-res per-tile depth-relative occluder mask so midground context is preserved!)
-    ds = 4 if w >= 2048 else 1
+    ds = 4 if (w >= 2048 and h % 4 == 0 and w % 4 == 0) else 1
     if ds > 1:
         lh, lw = h // ds, w // ds
         disp_lr = F.interpolate(disp0[None, None], size=(lh, lw), mode="area").squeeze(0).squeeze(0)
