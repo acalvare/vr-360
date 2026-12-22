@@ -191,9 +191,10 @@ def decode_erp_jpeg(
     icc_bytes = _extract_icc_profile(jpeg_bytes)
     rgb_u8, is_srgb = _normalize_icc_to_srgb(rgb_u8, icc_bytes)
 
-    # Convert to [3, H, W] float32 in [0, 1] without redundant CPU memcpy and resize on target device
+    # Convert to [3, H, W] float32 in [0, 1] without redundant copy when buffer is already writable
+    rgb_buf = np.ascontiguousarray(rgb_u8) if rgb_u8.flags.writeable else np.array(rgb_u8, dtype=np.uint8, copy=True)
     tensor = (
-        torch.from_numpy(np.ascontiguousarray(rgb_u8))
+        torch.from_numpy(rgb_buf)
         .to(device=device, dtype=torch.float32)
         .permute(2, 0, 1)
         .div_(255.0)

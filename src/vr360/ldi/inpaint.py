@@ -249,24 +249,30 @@ def inpaint_ldi_background(
             c_fg_disp = slice_circular_tile(fg_disp, tile)
             c_bg_disp = slice_circular_tile(bg_disp, tile)
 
-            # Full-res per-tile depth-relative occluder mask:
-            # Propagate each hole's background disparity via zero-sync Jump Flooding so a midground
-            # person (e.g. doorway man @ 0.30 in `024`, purple poncho @ 0.55 in `221`) sitting right
-            # behind a closer person's hole stays 100% UNMASKED as crisp genuine background context!
+            # Full-res per-tile depth-relative occluder mask + 3-px outer halo guard around c_hole:
+            # 1. Propagate each hole's background disparity via zero-sync Jump Flooding so midground
+            #    objects (doorway man @ 0.30 in `024`, purple poncho @ 0.55 in `221`) stay UNMASKED.
+            # 2. Expand LaMa's mask 3 px outward around `c_hole` so 1-2 px camera USM sharpening halos
+            #    (e.g. bright edge beside `230` bamboo pole) and sub-cutoff hair tips (`046`) never
+            #    contaminate LaMa's unmasked border context! (We still only write inside `hole_mask`.)
             hole_bg_field = _jump_flood_hole_bg_disp(c_bg_disp, c_hole)
             c_occ_local = c_hole | (c_fg_disp > hole_bg_field + 0.45 * jump_thr)
-            c_valid_bg = ~c_occ_local
+            dil_outer = (
+                F.max_pool2d(
+                    F.pad(c_hole.float()[None, None], (3, 3, 3, 3), mode="replicate"),
+                    kernel_size=7,
+                    stride=1,
+                )[0, 0]
+                > 0.5
+            )
+            full_mask = c_occ_local | dil_outer
+            c_valid_bg = ~full_mask
 
-            # CRITICAL: Pass the FULL local foreground occluder `c_occ_local` as LaMa's mask (mask=1),
-            # keeping `~c_occ_local` 100% crisp untouched 8K source background!
-            # This eliminates the flat-grey push-pull mush bug where leaving `c_occ & ~c_hole`
-            # unmasked forced BigLaMa to paint flat grey right behind people's heads!
             valid_bg_count = int(c_valid_bg.sum().item())
             if valid_bg_count >= 256:
-                eff_mask = c_occ_local
+                eff_mask = full_mask
                 lama_rgb = c_rgb
             else:
-                # Extreme degenerate tile (>99.9% foreground): fallback cleanly to push-pull + hole mask
                 eff_mask = c_hole
                 lama_rgb = _push_pull_fill_background(c_rgb, c_valid_bg) if valid_bg_count > 0 else c_rgb
 

@@ -252,34 +252,55 @@ def _solve_circular_poisson_gpu(
     gx_target: torch.Tensor,  # [H, W] target forward x-diff: u[:, x+1] - u[:, x] (circular)
     gy_target: torch.Tensor,  # [H-1, W] target forward y-diff: u[y+1, :] - u[y, :]
     valid_mask: torch.Tensor,  # [H, W] bool
-    anchor_weight: float = 5e-4,
+    anchor_weight: float = 5e-3,
     num_iters: int = 40,
+    max_dev_log: float = 0.45,
 ) -> torch.Tensor:
-    """3-level coarse-to-fine sky-masked circular Poisson solver on GPU (eliminates FOV seam arcs)."""
+    """3-level coarse-to-fine sky-masked circular Poisson solver on GPU (eliminates FOV seam arcs).
+
+    Masks gradients strictly to valid-to-valid edges BEFORE pooling so sky-surrounded tree twigs
+    never accumulate unbalanced gradients, and clamps output to `init_log_d ± max_dev_log`.
+    """
     h, w = init_log_d.shape
+    ok_x_fin = (valid_mask & torch.roll(valid_mask, shifts=-1, dims=1)).to(torch.float32)
+    ok_y_fin = (valid_mask[:-1, :] & valid_mask[1:, :]).to(torch.float32)
+    gx_clean = gx_target * ok_x_fin
+    gy_clean = gy_target * ok_y_fin
+
     if min(h, w) < 256:
-        return _solve_circular_poisson_single_level(
-            init_log_d, gx_target, gy_target, valid_mask, anchor_weight=anchor_weight, num_iters=num_iters
+        solved = _solve_circular_poisson_single_level(
+            init_log_d, gx_clean, gy_clean, valid_mask, anchor_weight=anchor_weight, num_iters=num_iters
+        )
+        return torch.where(
+            valid_mask,
+            solved.clamp(init_log_d - max_dev_log, init_log_d + max_dev_log),
+            init_log_d,
         )
 
-    # Build 3-level hierarchy: 1/4 -> 1/2 -> 1x (scaling finite differences by downsample factor!)
+    # Build 3-level hierarchy: 1/4 -> 1/2 -> 1x with valid-edge-normalized gradient pooling!
     scales = [4, 2, 1]
     x_curr: torch.Tensor | None = None
     for s in scales:
         if s == 1:
-            init_s, gx_s, gy_s, vm_s = init_log_d, gx_target, gy_target, valid_mask
+            init_s, gx_s, gy_s, vm_s = init_log_d, gx_clean, gy_clean, valid_mask
             iters_s = num_iters
         else:
             vm_f = valid_mask.float()[None, None]
-            # Weighted area average of init_log_d over valid pixels
             v_sum = F.avg_pool2d(vm_f, kernel_size=s, stride=s).squeeze(0).squeeze(0)
             i_sum = F.avg_pool2d((init_log_d * valid_mask.float())[None, None], kernel_size=s, stride=s).squeeze(0).squeeze(0)
             vm_s = v_sum > 0.25
             init_s = torch.where(vm_s, i_sum / v_sum.clamp_min(1e-5), torch.zeros_like(i_sum))
-            # Scale gradients by factor `s` since each coarse pixel spans `s` fine pixels
-            gx_s = F.avg_pool2d(gx_target[None, None], kernel_size=s, stride=s).squeeze(0).squeeze(0) * float(s)
-            gy_full = F.pad(gy_target[None, None], (0, 0, 0, 1), mode="replicate")
-            gy_s = (F.avg_pool2d(gy_full, kernel_size=s, stride=s).squeeze(0).squeeze(0) * float(s))[:-1, :]
+
+            # Valid-edge-normalized coarse gradient pooling (prevents sky/twig boundary overshoot!)
+            gx_num = F.avg_pool2d(gx_clean[None, None], kernel_size=s, stride=s).squeeze(0).squeeze(0)
+            gx_den = F.avg_pool2d(ok_x_fin[None, None], kernel_size=s, stride=s).squeeze(0).squeeze(0)
+            gx_s = torch.where(gx_den > 0.25, (gx_num / gx_den.clamp_min(1e-5)) * float(s), torch.zeros_like(gx_num))
+
+            gy_pad = F.pad(gy_clean[None, None], (0, 0, 0, 1), mode="constant", value=0.0)
+            oky_pad = F.pad(ok_y_fin[None, None], (0, 0, 0, 1), mode="constant", value=0.0)
+            gy_num = F.avg_pool2d(gy_pad, kernel_size=s, stride=s).squeeze(0).squeeze(0)[:-1, :]
+            gy_den = F.avg_pool2d(oky_pad, kernel_size=s, stride=s).squeeze(0).squeeze(0)[:-1, :]
+            gy_s = torch.where(gy_den > 0.25, (gy_num / gy_den.clamp_min(1e-5)) * float(s), torch.zeros_like(gy_num))
             iters_s = num_iters + 15
 
         if x_curr is not None:
@@ -297,6 +318,8 @@ def _solve_circular_poisson_gpu(
             num_iters=iters_s,
             x0=x0,
         )
+        # Keep coarse/fine iterates tightly bounded around aligned multi-view init_s
+        x_curr = torch.where(vm_s, x_curr.clamp(init_s - max_dev_log, init_s + max_dev_log), init_s)
 
     assert x_curr is not None
     return x_curr
@@ -585,8 +608,9 @@ class MoGe2DepthEstimator:
             gx_target,
             gy_target,
             valid_solve,
-            anchor_weight=5e-4,
+            anchor_weight=5e-3,
             num_iters=40,
+            max_dev_log=0.45,
         )
         # Re-anchor exact global median log-scale strictly on finite non-sky valid pixels!
         if bool(valid_solve.any()):
