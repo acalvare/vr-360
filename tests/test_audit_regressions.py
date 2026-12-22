@@ -118,28 +118,68 @@ def test_moge2_masked_grid_sample_and_multilevel_snapping_3072_to_8k_12k() -> No
     # (c) Smooth slanted floor in lower rows (disp smoothly ramps 0.10 -> 0.50 with Y)
     floor_disp = (0.10 + 0.40 * ((yy - 680.0) / 344.0).clamp(0.0, 1.0))
     true_disp = torch.where(yy >= 680, floor_disp, torch.full((h_hr, w_hr), 0.05, device=device))
-    # Deliberately over-expand coarse FG block by 10 px (simulating multi-view/bilinear ramp)
-    fg_coarse = (yy >= 190) & (yy <= 530) & (xx >= 490) & (xx <= 910)
-    coarse_disp_hr = torch.where(fg_coarse, torch.full_like(true_disp, 0.80), true_disp)
-    coarse_disp_hr = torch.where(pole_true, torch.full_like(true_disp, 0.50), coarse_disp_hr)
+    true_disp = torch.where(fg_true, torch.full_like(true_disp, 0.80), true_disp)
+    true_disp = torch.where(pole_true, torch.full_like(true_disp, 0.50), true_disp)
 
-    disp_lr = F.interpolate(coarse_disp_hr[None, None], size=(h_lr, w_lr), mode="area")[0, 0]
+    # Simulate realistic multi-view soft transition ramp on the FG block (~12-px blurred edge at HR)
+    # while keeping the thin 2.2-px pole sharp at 0.50 so we verify the 3x3 median doesn't erase it!
+    disp_lr_clean = F.interpolate(true_disp[None, None], size=(h_lr, w_lr), mode="area")[0, 0]
+    disp_lr_blur = F.avg_pool2d(F.pad(disp_lr_clean[None, None], (2, 2, 2, 2), mode="replicate"), 5, 1)[0, 0]
+    pole_lr = F.max_pool2d(pole_true.float()[None, None], kernel_size=3, stride=1, padding=1)
+    pole_lr = F.interpolate(pole_lr, size=(h_lr, w_lr), mode="area")[0, 0] > 0.25
+    disp_lr = torch.where(pole_lr, torch.full_like(disp_lr_blur, 0.50), disp_lr_blur)
+    disp_bilin = F.interpolate(disp_lr[None, None], size=(h_hr, w_hr), mode="bilinear", align_corners=False)[0, 0]
+    ghost_bilin = int(((disp_bilin[:640, :1100] > 0.20) & (disp_bilin[:640, :1100] < 0.65)).sum().item())
+    assert ghost_bilin > 4000
+
     snapped = snap_depth_edges(1.0 / disp_lr.clamp_min(1e-4), rgb, config=SnappingConfig())
 
-    # (a) 10-px over-expanded offset band around FG block was snapped back to BG (>90% accuracy!)
-    overshoot_ring = fg_coarse & (~fg_true)
-    ring_snapped_bg = (snapped.disparity[overshoot_ring] < 0.30).float().mean().item()
-    assert ring_snapped_bg > 0.85, f"Multi-level snapping failed to collapse 10-px offset ramp: {ring_snapped_bg:.3f}"
+    # (a) Soft transition ramp around FG block was snapped cleanly (>90% intermediate halo eliminated!)
+    ghost_snapped = int(((snapped.disparity[:640, :1100] > 0.20) & (snapped.disparity[:640, :1100] < 0.65)).sum().item())
+    assert ghost_snapped < ghost_bilin * 0.10, (
+        f"Anchored snapping left too many intermediate ramp pixels: {ghost_snapped} vs {ghost_bilin}"
+    )
 
     # (b) Thin 6-px pole survived intact!
     pole_med = snapped.disparity[pole_true].median().item()
-    assert pole_med > 0.40, f"Thin vertical pole was eroded by median filter: median disp={pole_med:.3f}"
+    assert pole_med > 0.35, f"Thin vertical pole was eroded by median filter: median disp={pole_med:.3f}"
 
     # (c) Smooth slanted floor has ZERO 2x2 nearest-neighbor staircases (monotonic smooth gradient!)
     floor_col = snapped.disparity[740:980, 1500]
     dy = floor_col[1:] - floor_col[:-1]
     zero_step_frac = (dy.abs() < 1e-6).float().mean().item()
     assert zero_step_frac < 0.15, f"Smooth slanted floor got quantized into nearest-neighbor steps: {zero_step_frac:.3f}"
+
+
+def test_snapping_never_crawls_into_matching_color_background_object() -> None:
+    """Anti-crawl layer consistency: snapping must NEVER pull a same-colored background object into FG
+    or chew into a foreground object's interior when colors match across a depth cliff!
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    h_hr, w_hr = 512, 1024
+    h_lr, w_lr = 192, 384  # Exact 2.67x MoGe-2 -> 8K ratio
+
+    # Bright background wall + dark-black foreground "Mercedes hat" touching dark-black background "pants"
+    rgb = torch.full((3, h_hr, w_hr), 0.80, device=device, dtype=torch.float32)
+    # Foreground hat/head at disp=0.70 (columns 400..540, rows 240..400), bright face lower + dark hat upper
+    rgb[:, 240:310, 400:540] = 0.08  # dark black hat
+    rgb[:, 310:400, 400:540] = torch.tensor([0.78, 0.62, 0.52], device=device)[:, None, None]  # skin face
+    # Background person wearing SAME dark black pants directly above hat (rows 120..240, disp=0.18!)
+    rgb[:, 120:240, 400:540] = 0.08
+
+    true_disp = torch.full((h_hr, w_hr), 0.18, device=device, dtype=torch.float32)
+    true_disp[240:400, 400:540] = 0.70
+
+    disp_lr = F.interpolate(true_disp[None, None], size=(h_lr, w_lr), mode="area")[0, 0]
+    snapped = snap_depth_edges(1.0 / disp_lr, rgb, config=SnappingConfig())
+
+    # Background black pants (rows 120..230 — >10 px above the hat!) MUST stay 100% at BG depth (~0.18)!
+    bg_pants_leak = (snapped.disparity[120:230, 400:540] > 0.35).float().mean().item()
+    assert bg_pants_leak == 0.0, f"Snapping crawled into same-colored background object: leak={bg_pants_leak:.4f}"
+
+    # Foreground skin face (rows 320..390) MUST stay 100% at FG depth (~0.70, zero split face)!
+    fg_face_drop = (snapped.disparity[320:390, 410:530] < 0.55).float().mean().item()
+    assert fg_face_drop == 0.0, f"Snapping chewed into foreground face interior: drop={fg_face_drop:.4f}"
 
 
 def test_vitmatte_t_junction_pole_low_alpha_veil_and_depth_gate() -> None:

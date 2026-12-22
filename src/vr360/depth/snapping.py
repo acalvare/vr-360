@@ -1,12 +1,17 @@
-"""Silhouette-anchored multiscale bimodal discontinuity edge snapping & anti-aliased boundary alpha (M1).
+"""Original-anchored bimodal discontinuity edge snapping & boundary alpha (M1).
 
-Eliminates soft bilinear/guided-filter depth ramps around heads, hair, hats, and foreground
-silhouettes (PLAN.md §2) WITHOUT allowing background color similarity (e.g. dark rocks behind
-dark hair or tan rocks behind skin) to erode inward into faces, ears, or beards:
-- Only snaps pixels inside genuine disparity transition zones (or immediate 1-2 px contours)
-- Uses a depth-proximity + foreground-protective affinity prior so pure foreground interior
-  is never eaten by similarly colored background
-- Uses clean 1-px outer silhouette anti-alias alpha feathering with zero dark color-subtraction ringing
+Eliminates soft bilinear/CNN depth ramps around heads, hair, hats, and foreground silhouettes
+WITHOUT EVER crawling across solid foreground/background interiors or splitting people across
+depth layers:
+- Computes a FIXED eligibility mask ONCE from native low-res model depth (`disp_lr`), strictly
+  containing genuine intermediate transition ramps (`0.04 < rel < 0.96`) plus a 1-px cliff
+  boundary at `w_lr`.
+- Because `eligible_mask` is permanently anchored to the original model depth and NEVER expanded
+  across passes, color similarity can NEVER region-grow onto unrelated background people, hats,
+  or legs — and can NEVER chew inward to split a foreground person's face or body!
+- Upsamples smoothly with bilinear interpolation everywhere outside `eligible_mask` (zero 2x2
+  nearest-neighbor staircases at 10K/12K) and preserves thin coherent foreground ridges during
+  3x3 median speckle cleanup.
 """
 
 from __future__ import annotations
@@ -22,12 +27,12 @@ from vr360.config import SnappingConfig
 
 @dataclass
 class SnappedDepthResult:
-    """Output of multiscale bimodal depth snapping + boundary alpha."""
+    """Output of original-anchored bimodal depth snapping + boundary alpha."""
 
     radial_m: torch.Tensor  # [H, W] float32 snapped metric radial distance (+inf for sky)
     disparity: torch.Tensor  # [H, W] float32 snapped disparity (1/d, 0 for sky)
     discontinuity_mask: torch.Tensor  # [H, W] bool snapped discontinuity contour
-    boundary_alpha: torch.Tensor  # [H, W] float32 in [0, 1] (1.0 everywhere except 1-px FG contour)
+    boundary_alpha: torch.Tensor  # [H, W] float32 in [0, 1] (1.0 everywhere except outer FG contour)
     fg_rgb_clean: torch.Tensor  # [3, H, W] float32 clean foreground RGB
 
 
@@ -60,26 +65,21 @@ def _circular_max_min_pool(disp: torch.Tensor, radius: int) -> tuple[torch.Tenso
     return d_max, d_min
 
 
-def _bimodal_snap_level(
+def _bimodal_snap_anchored(
     disp: torch.Tensor,
     opp_col: torch.Tensor,
+    eligible_mask: torch.Tensor,
     *,
     radius: int,
     disp_jump_abs: float,
     disp_jump_rel: float,
     color_sigma: float,
-    restrict_to_ramp: bool = True,
-    fg_protect_bias: float = 1.25,
     strip_h: int = 512,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run one silhouette-anchored bimodal color-affinity snapping pass at resolution [H, W].
+    """Run one strictly anchored bimodal color-affinity snapping pass inside `eligible_mask`.
 
-    - When `restrict_to_ramp=True` (coarsest pass collapsing bilinear/CNN ramp), only pixels
-      within the uncertain transition band (either intermediate disparity or within 1 px of the
-      ramp) are eligible to flip, preventing background from marching 20+ px into faces/ears.
-    - Applies a mild foreground-protective bias (`fg_protect_bias > 1`) when foreground and
-      background colors are ambiguous (e.g. dark hair against dark rocks) so ears, hair, and
-      beards never tear off onto the background layer.
+    Only pixels inside `eligible_mask` (fixed from original MoGe-2 depth ramps) can ever change
+    depth; non-band interior pixels act as clean foreground/background color anchors.
     """
     h, w = disp.shape
     device = disp.device
@@ -87,35 +87,16 @@ def _bimodal_snap_level(
     d_max, d_min = _circular_max_min_pool(disp, radius)
     span = d_max - d_min
     is_jump = (span > disp_jump_abs) & ((span / (d_max + 0.05)) > disp_jump_rel)
-    if not bool(is_jump.any()):
-        return disp, is_jump
-
-    # Normalized position of current pixel within local [d_min, d_max]
-    rel_pos = (disp - d_min) / span.clamp_min(1e-6)  # 0 = pure BG, 1 = pure FG
-
-    if restrict_to_ramp:
-        # Eligible pixels: intermediate ramp (0.06..0.94) OR within `near_r` px of the coarse cliff
-        # Keep near_r <= radius - 2 so the window always reaches pure non-band FG & BG anchors!
-        near_r = max(1, min(4, radius - 2))
-        d_max_n, d_min_n = _circular_max_min_pool(disp, near_r)
-        near_cliff = (d_max_n - d_min_n) > (0.5 * disp_jump_abs)
-        band = is_jump & (((rel_pos > 0.06) & (rel_pos < 0.94)) | near_cliff)
-    else:
-        # Fine pyramid refinement: within `radius - 1` px of snapped contour so anchors lie inside window
-        near_r = max(1, min(2, radius - 1))
-        d_max_n, d_min_n = _circular_max_min_pool(disp, near_r)
-        band = is_jump & ((d_max_n - d_min_n) > disp_jump_abs)
-
+    band = is_jump & eligible_mask
     if not bool(band.any()):
         return disp, band
 
+    rel_pos = (disp - d_min) / span.clamp_min(1e-6)  # 0 = pure BG, 1 = pure FG
     inv_2sig2 = 1.0 / (2.0 * max(color_sigma, 1e-3) ** 2)
     spatial_sig2 = max(1.0, (0.75 * radius) ** 2)
 
     disp_pad = _circular_pad_2d(disp, radius, radius)
     col_pad = _circular_pad_2d(opp_col, radius, radius)
-    # Exclude uncertain `band` pixels from FG/BG color anchors so an erroneous depth overshoot
-    # (e.g. white wall erroneously at FG depth) NEVER votes as its own FG color anchor!
     anc_pad = _circular_pad_2d((~band).float(), radius, radius) > 0.5
 
     out_disp = disp.clone()
@@ -132,13 +113,10 @@ def _bimodal_snap_level(
         sp_s = span[y0:y1]
         rel_s = rel_pos[y0:y1]
 
-        # Pure plateau clusters
         fg_thr = d_hi - 0.22 * sp_s
         bg_thr = d_lo + 0.22 * sp_s
-
         col_c = opp_col[:, y0:y1, :]
 
-        # Strict non-band anchor accumulators + fallback all-neighbor accumulators (for thin poles)
         sum_w_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
         sum_wd_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
         cnt_fg = torch.zeros((sh, w), device=device, dtype=torch.float32)
@@ -186,7 +164,6 @@ def _bimodal_snap_level(
                 sum_wd_bg.add_(w_bg * nb_d)
                 cnt_bg.add_(is_bg * w_sp)
 
-                # Fallback (exclude self dy==0,dx==0 so an overshoot pixel still never anchors itself!)
                 if dy != 0 or dx != 0:
                     fw_fg = w_col * is_fg_all
                     fb_w_fg.add_(fw_fg)
@@ -215,11 +192,7 @@ def _bimodal_snap_level(
         bg_val = torch.where(eff_w_bg > 1e-7, eff_wd_bg / eff_w_bg.clamp_min(1e-7), d_lo)
 
         # Symmetric ambiguity-gated hysteresis prior:
-        # - When foreground and background colors are clearly distinct (|aff_fg - aff_bg| >= 0.22),
-        #   true color affinity snaps depth overshoots/undershoots cleanly onto the exact RGB edge!
-        # - When colors are ambiguous (|aff_fg - aff_bg| < 0.22), strongly preserve each pixel's
-        #   existing side (pure BG stays BG with zero outward expansion; pure FG stays FG so dark
-        #   hair/ears against dark rocks never erode), with gentle FG preference strictly on ramps!
+        # preserves existing side when colors are ambiguous; snaps cleanly on clear contrast!
         ambiguous = torch.abs(aff_fg - aff_bg) < 0.22
         is_pure_fg_s = rel_s > 0.72
         is_pure_bg_s = rel_s < 0.25
@@ -242,8 +215,8 @@ def _bimodal_snap_level(
         snapped_s = torch.where(choose_fg, fg_val, bg_val)
         out_disp[y0:y1] = torch.where(band_s, snapped_s, disp[y0:y1])
 
-    # 3x3 circular median strictly inside the snapped band eliminates isolated 1-px noise specks
-    # while protecting coherent thin foreground ridges (1-2 px vertical/horizontal poles & ropes)!
+    # 3x3 circular median strictly inside `band` removes isolated 1-px noise specks
+    # while protecting coherent thin foreground ridges (vertical/horizontal poles & ropes)!
     d_pad3 = _circular_pad_2d(out_disp, 1, 1)
     for y0 in range(0, h, strip_h):
         y1 = min(h, y0 + strip_h)
@@ -258,7 +231,6 @@ def _bimodal_snap_level(
         ]
         med = torch.stack(neighs, dim=0).median(dim=0).values
         cur_s = out_disp[y0:y1]
-        # neighs indices: 1=(up), 3=(left), 5=(right), 7=(down)
         ridge_thr = cur_s - 0.5 * disp_jump_abs
         vert_ridge = (neighs[1] >= ridge_thr) & (neighs[7] >= ridge_thr)
         horiz_ridge = (neighs[3] >= ridge_thr) & (neighs[5] >= ridge_thr)
@@ -275,17 +247,10 @@ def _dilate_fg_contour_and_feather_alpha(
     *,
     disp_jump_abs: float,
     disp_jump_rel: float,
-    fg_dilate_px: int = 5,
-    feather_px: int = 3,
+    fg_dilate_px: int = 0,
+    feather_px: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Hollywood-stereo foreground-protective contour dilation + smooth outer alpha feather.
-
-    Prevents semi-transparent wispy hair, ear rims, and anti-aliased cheek pixels from ever
-    being left behind on the background layer (which causes floating ghost silhouettes 30+ px
-    behind people's heads). Dilates foreground disparity outward by `fg_dilate_px` strictly at
-    true depth discontinuities, then smoothly feathers `boundary_alpha` across the outermost
-    `feather_px` pixels so the padded fringe dissolves invisibly into the LaMa-inpainted Layer 1.
-    """
+    """Optional outer contour dilation (default 0 when ViTMatte is active) + subtle fallback feather."""
     _, h, w = rgb.shape
     device = rgb.device
 
@@ -295,18 +260,15 @@ def _dilate_fg_contour_and_feather_alpha(
     if not bool(is_cliff.any()):
         return disp, is_cliff, torch.ones((h, w), device=device, dtype=torch.float32), rgb
 
-    # Dilate ONLY at true discontinuity jumps by `fg_dilate_px` (leaving smooth interior gradients untouched!)
     if fg_dilate_px > 0:
         d_max_dil, d_min_dil = _circular_max_min_pool(disp, fg_dilate_px)
         span_dil = d_max_dil - d_min_dil
         near_jump = (span_dil > disp_jump_abs) & ((span_dil / (d_max_dil + 0.05)) > disp_jump_rel)
-        # Only pull up pixels that sit on the background side immediately adjacent to a foreground cliff
         is_bg_next_to_fg = near_jump & (disp < d_max_dil - 0.35 * span_dil)
         disp_dil = torch.where(is_bg_next_to_fg, d_max_dil, disp)
     else:
         disp_dil = disp
 
-    # Recompute exact outer cliff contour after foreground dilation
     d_max_c, d_min_c = _circular_max_min_pool(disp_dil, 1)
     span_c = d_max_c - d_min_c
     cliff_c = (span_c > disp_jump_abs) & ((span_c / (d_max_c + 0.05)) > disp_jump_rel)
@@ -314,10 +276,6 @@ def _dilate_fg_contour_and_feather_alpha(
     if feather_px <= 0 or not bool(cliff_c.any()):
         return disp_dil, cliff_c, torch.ones((h, w), device=device, dtype=torch.float32), rgb
 
-    # Smooth distance-based alpha ramp strictly INWARD across the outermost `feather_px` pixels
-    # of the dilated foreground rim: outer 1st px -> 0.20, 2nd -> 0.48, 3rd -> 0.76, 4th -> 0.92.
-    # Because those outer pixels sit just outside the hair/ear on pure background, feathering them
-    # over identical Layer-1 LaMa background makes the silhouette transition 100% invisible!
     alpha = torch.ones((h, w), device=device, dtype=torch.float32)
     d_max_f, d_min_f = _circular_max_min_pool(disp_dil, feather_px + 1)
     span_f = d_max_f - d_min_f
@@ -345,7 +303,7 @@ def snap_depth_edges(
     *,
     sky_disp_thresh: float = 1e-4,
 ) -> SnappedDepthResult:
-    """Upsample & snap radial depth map bimodally to sharp RGB edges with clean boundary alpha."""
+    """Upsample & snap radial depth map strictly inside original depth ramps (zero layer splitting)."""
     cfg = config or SnappingConfig()
     _, h_hr, w_hr = rgb_hr.shape
     device = rgb_hr.device
@@ -373,67 +331,60 @@ def snap_depth_edges(
             fg_rgb_clean=rgb_hr,
         )
 
-    # True coarse-to-fine 2x pyramid starting at native model width `w_lr` (never downsampling below
-    # `w_lr` and never collapsing `3072 -> 8192` into a single fine pass!).
+    # Compute the PERMANENT eligibility mask ONCE from native low-res model depth (`disp_lr`):
+    # Strictly genuine intermediate transition ramps (`0.04 < rel < 0.96`) + exact 1-px cliff border.
+    # Because this mask is NEVER expanded across passes, snapping is mathematically guaranteed NEVER
+    # to region-grow onto background people/hats or chew into foreground faces/bodies!
     _, w_lr = disp_lr.shape
+    d_max0, d_min0 = _circular_max_min_pool(disp_lr, 3)
+    sp0 = d_max0 - d_min0
+    is_j0 = (sp0 > cfg.disp_jump_abs) & ((sp0 / (d_max0 + 0.05)) > cfg.disp_jump_rel)
+    rel0 = (disp_lr - d_min0) / sp0.clamp_min(1e-6)
+    d_max1, d_min1 = _circular_max_min_pool(disp_lr, 1)
+    on_cliff1 = (d_max1 - d_min1) > (0.5 * cfg.disp_jump_abs)
+    eligible_lr = is_j0 & (((rel0 > 0.04) & (rel0 < 0.96)) | on_cliff1)
+
+    # Build clean coarse-to-fine pyramid starting at native `w_lr` (never below `w_lr`):
+    # e.g. MoGe-2 3072 -> 8192/10240/12288, or low-res DA² 1024 -> 2048 -> 4096 -> 8192
     widths: list[int] = []
     if w_lr < w_hr:
-        lw = max(256, w_lr)
+        lw = w_lr
         while lw < w_hr:
             widths.append(lw)
             nxt = lw * 2
-            # Avoid a redundant near-full-res penultimate level (e.g. 6144 before 8192 is great, 7500 isn't)
-            if nxt >= int(w_hr * 0.88):
+            if nxt >= int(w_hr * 0.68):
                 break
             lw = nxt
     widths.append(w_hr)
     widths = sorted(set(widths))
 
-    levels: list[tuple[int, int, int, int, bool]] = []
+    curr_disp = disp_lr
     for idx, lw in enumerate(widths):
         lh = h_hr if lw == w_hr else max(1, round(h_hr * (lw / float(w_hr))))
-        if idx == 0:
-            # Coarsest native level: r=6 with near_r=4 lets anchor window reach cleanly past
-            # 10-20 px multi-view overshoots onto pure FG and pure BG interiors!
-            levels.append((lh, lw, 6 if lw <= 3200 else 5, 3, True))
-        else:
-            levels.append((lh, lw, 3, 1, False))
+        elig_lvl = (
+            eligible_lr
+            if (lh, lw) == disp_lr.shape
+            else (
+                F.interpolate(eligible_lr.float()[None, None], size=(lh, lw), mode="nearest").squeeze(0).squeeze(0)
+                > 0.5
+            )
+        )
 
-    curr_disp = disp_lr
-    for idx, (lh, lw, rad, n_passes, restrict_ramp) in enumerate(levels):
         if curr_disp.shape != (lh, lw):
-            if idx == 0:
-                curr_disp = F.interpolate(
-                    curr_disp.unsqueeze(0).unsqueeze(0),
-                    size=(lh, lw),
-                    mode="bilinear",
-                    align_corners=False,
-                ).squeeze(0).squeeze(0)
-            else:
-                # Discontinuity-aware hybrid upsampling: smooth bilinear everywhere on floors/walls/faces
-                # (zero 2x2 nearest-neighbor staircases at 10K/12K!) and crisp nearest strictly within
-                # 2 px of snapped occlusion cliffs!
-                d_max_p, d_min_p = _circular_max_min_pool(curr_disp, 1)
-                sp_p = d_max_p - d_min_p
-                jump_p = (sp_p > cfg.disp_jump_abs) & ((sp_p / (d_max_p + 0.05)) > cfg.disp_jump_rel)
-                jump_p = F.max_pool2d(
-                    _circular_pad_2d(jump_p.float()[None, None], 1, 1), kernel_size=3, stride=1
-                ).squeeze(0).squeeze(0) > 0.5
-                jump_up = (
-                    F.interpolate(jump_p.float()[None, None], size=(lh, lw), mode="nearest").squeeze(0).squeeze(0) > 0.5
-                )
-                d_bilin = F.interpolate(
-                    curr_disp.unsqueeze(0).unsqueeze(0),
-                    size=(lh, lw),
-                    mode="bilinear",
-                    align_corners=False,
-                ).squeeze(0).squeeze(0)
-                d_near = F.interpolate(
-                    curr_disp.unsqueeze(0).unsqueeze(0),
-                    size=(lh, lw),
-                    mode="nearest",
-                ).squeeze(0).squeeze(0)
-                curr_disp = torch.where(jump_up, d_near, d_bilin)
+            # Discontinuity-aware hybrid upsampling: smooth bilinear everywhere OUTSIDE the fixed
+            # ramp mask (zero 2x2 nearest staircases on floors/walls/faces!) and crisp nearest inside!
+            d_bilin = F.interpolate(
+                curr_disp.unsqueeze(0).unsqueeze(0),
+                size=(lh, lw),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0).squeeze(0)
+            d_near = F.interpolate(
+                curr_disp.unsqueeze(0).unsqueeze(0),
+                size=(lh, lw),
+                mode="nearest",
+            ).squeeze(0).squeeze(0)
+            curr_disp = torch.where(elig_lvl, d_near, d_bilin)
 
         if (lh, lw) == (h_hr, w_hr):
             rgb_lvl = rgb_hr
@@ -447,20 +398,19 @@ def snap_depth_edges(
             ).squeeze(0)
         opp_lvl = _rgb_to_opponent(rgb_lvl)
 
-        for _ in range(n_passes):
-            curr_disp, _ = _bimodal_snap_level(
-                curr_disp,
-                opp_lvl,
-                radius=rad,
-                disp_jump_abs=cfg.disp_jump_abs,
-                disp_jump_rel=cfg.disp_jump_rel,
-                color_sigma=cfg.color_sigma,
-                restrict_to_ramp=restrict_ramp,
-                strip_h=256 if lw > 8192 else 512,
-            )
+        # Single crisp anchored pass per level (radius 4 at native w_lr, radius 3 at finer levels)
+        rad = 4 if idx == 0 else 3
+        curr_disp, _ = _bimodal_snap_anchored(
+            curr_disp,
+            opp_lvl,
+            elig_lvl,
+            radius=rad,
+            disp_jump_abs=cfg.disp_jump_abs,
+            disp_jump_rel=cfg.disp_jump_rel,
+            color_sigma=cfg.color_sigma,
+            strip_h=256 if lw > 8192 else 512,
+        )
 
-    # Respect explicit fg_dilate_px from SnappingConfig (default 0 when ViTMatte handles hair matting,
-    # eliminating the floating background-colored outline around people in 3D stereo!).
     fg_dilate_px = int(cfg.fg_dilate_px)
     feather_px = 4 if fg_dilate_px >= 6 else (min(3, max(cfg.alpha_band_px, 2)) if fg_dilate_px >= 3 else cfg.alpha_band_px)
 
