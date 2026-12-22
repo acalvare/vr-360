@@ -10,8 +10,10 @@ Zero intermediate PNG files on disk:
 from __future__ import annotations
 
 import json
+import queue
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -216,10 +218,11 @@ def yuv420p10le_to_rgb_f32_gpu(
     if len(raw_bytes) != expected:
         raise ValueError(f"Expected {expected} bytes for yuv420p10le {width}x{height}, got {len(raw_bytes)}")
 
-    arr = np.frombuffer(raw_bytes, dtype="<u2")
-    y_u16 = torch.from_numpy(np.array(arr[:y_elems].reshape(height, width), copy=True)).to(device=device, dtype=torch.float32)
-    u_u16 = torch.from_numpy(np.array(arr[y_elems : y_elems + uv_elems].reshape(uv_h, uv_w), copy=True)).to(device=device, dtype=torch.float32)
-    v_u16 = torch.from_numpy(np.array(arr[y_elems + uv_elems :].reshape(uv_h, uv_w), copy=True)).to(device=device, dtype=torch.float32)
+    # Single writable buffer -> zero redundant per-plane CPU copies!
+    buf = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint16).to(device=device, dtype=torch.float32)
+    y_u16 = buf[:y_elems].reshape(height, width)
+    u_u16 = buf[y_elems : y_elems + uv_elems].reshape(uv_h, uv_w)
+    v_u16 = buf[y_elems + uv_elems :].reshape(uv_h, uv_w)
 
     # Upsample chromaplanes smoothly to full resolution
     uv = torch.stack((u_u16, v_u16), dim=0).unsqueeze(0)  # [1, 2, H/2, W/2]
@@ -304,6 +307,7 @@ class VideoFrameReader:
         self.ffmpeg_exe = find_ffmpeg(ffmpeg_path)
         self.frame_bytes = (self.width * self.height + 2 * (self.width // 2) * (self.height // 2)) * 2
         self._proc: subprocess.Popen[bytes] | None = None
+        self._hit_eof: bool = False
 
     def __enter__(self) -> VideoFrameReader:
         cmd: list[str] = [self.ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
@@ -340,9 +344,11 @@ class VideoFrameReader:
             chunks.append(chunk)
             rem -= len(chunk)
         if not chunks:
+            self._hit_eof = True
             return None
         buf = b"".join(chunks)
         if len(buf) < self.frame_bytes:
+            self._hit_eof = True
             return None
         return buf
 
@@ -359,8 +365,10 @@ class VideoFrameReader:
         try:
             if self._proc.stdout is not None:
                 self._proc.stdout.close()
+            if not self._hit_eof and self._proc.poll() is None:
+                self._proc.terminate()
             self._proc.wait(timeout=10)
-            if exc_type is None and self._proc.returncode not in (0, None):
+            if exc_type is None and self._hit_eof and self._proc.returncode not in (0, None):
                 stderr = self._proc.stderr.read().decode("utf-8", errors="replace") if self._proc.stderr else ""
                 if stderr.strip():
                     raise RuntimeError(f"ffmpeg decode failed ({self._proc.returncode}): {stderr.strip()}")
@@ -405,6 +413,9 @@ class VideoFrameWriter:
         self.duration_s = duration_s
         self.ffmpeg_exe = find_ffmpeg(ffmpeg_path)
         self._proc: subprocess.Popen[bytes] | None = None
+        self._write_q: queue.Queue[bytes | None] | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._writer_err: BaseException | None = None
 
     def __enter__(self) -> VideoFrameWriter:
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -505,29 +516,55 @@ class VideoFrameWriter:
             ]
         )
         self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._write_q = queue.Queue(maxsize=4)
+        self._writer_err = None
+
+        def _drain_loop() -> None:
+            assert self._proc is not None and self._proc.stdin is not None and self._write_q is not None
+            try:
+                while True:
+                    item = self._write_q.get()
+                    if item is None:
+                        break
+                    self._proc.stdin.write(item)
+            except BaseException as exc:  # noqa: BLE001
+                self._writer_err = exc
+
+        self._writer_thread = threading.Thread(target=_drain_loop, daemon=True)
+        self._writer_thread.start()
         return self
 
     def write_eye_pair(self, left_rgb: torch.Tensor, right_rgb: torch.Tensor) -> None:
-        """Encode one Over-Under stereo frame pair (Top=Left, Bottom=Right) directly via GPU P010LE."""
-        assert self._proc is not None and self._proc.stdin is not None
+        """Encode one Over-Under stereo frame pair asynchronously via background NVENC pipe thread."""
+        if self._writer_err is not None:
+            raise RuntimeError(f"Async NVENC writer failed: {self._writer_err}") from self._writer_err
+        assert self._write_q is not None
         payload = rgb_f32_to_p010le_gpu(left_rgb, right_rgb)
-        self._proc.stdin.write(payload)
+        self._write_q.put(payload)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._proc is None:
             return
         stderr_txt = ""
         try:
+            if self._write_q is not None and self._writer_thread is not None:
+                self._write_q.put(None)
+                self._writer_thread.join(timeout=120)
             if self._proc.stdin is not None:
                 self._proc.stdin.close()
             self._proc.wait(timeout=120)
             if self._proc.stderr is not None:
                 stderr_txt = self._proc.stderr.read().decode("utf-8", errors="replace").strip()
-            if exc_type is None and self._proc.returncode != 0:
-                raise RuntimeError(f"ffmpeg encode failed ({self._proc.returncode}): {stderr_txt}")
+            if exc_type is None:
+                if self._writer_err is not None:
+                    raise RuntimeError(f"Async NVENC writer failed: {self._writer_err}") from self._writer_err
+                if self._proc.returncode != 0:
+                    raise RuntimeError(f"ffmpeg encode failed ({self._proc.returncode}): {stderr_txt}")
         finally:
             if self._proc.poll() is None:
                 self._proc.kill()
             if self._proc.stderr is not None:
                 self._proc.stderr.close()
             self._proc = None
+            self._write_q = None
+            self._writer_thread = None

@@ -139,6 +139,9 @@ class SphericalVideoDepthEstimator:
         self._prev_face_inputs: list[torch.Tensor] | None = None
         self._tail_face_depths: list[torch.Tensor] | None = None  # each [INTERP_LEN, R, R]
         self._ema_face_log_offsets: torch.Tensor | None = None  # [6] smooth cross-face log offsets
+        # Clip-locked disparity calibration (`disp_true = a * disp_vda + b`) fitted from MoGe-2 keyframes
+        self._disp_scale_a: float = 1.0
+        self._disp_shift_b: float = 0.0
 
     def load(self) -> Any:
         """Load Metric Video Depth Anything weights onto `self.device`."""
@@ -164,6 +167,23 @@ class SphericalVideoDepthEstimator:
         self._prev_face_inputs = None
         self._tail_face_depths = None
         self._ema_face_log_offsets = None
+
+    def set_disparity_calibration(self, scale_a: float, shift_b: float) -> None:
+        """Set clip-locked affine disparity calibration (`disp_true = scale_a * disp_vda + shift_b`)."""
+        self._disp_scale_a = float(max(0.25, min(12.0, scale_a)))
+        self._disp_shift_b = float(max(-0.5, min(0.5, shift_b)))
+
+    def apply_calibration(self, radial_m: torch.Tensor) -> torch.Tensor:
+        """Apply clip-locked MoGe-2 metric disparity calibration to raw VDA spherical radial depth."""
+        if abs(self._disp_scale_a - 1.0) < 1e-4 and abs(self._disp_shift_b) < 1e-5:
+            return radial_m
+        disp_raw = torch.where(torch.isinf(radial_m), torch.zeros_like(radial_m), 1.0 / radial_m.clamp_min(0.20))
+        disp_cal = (self._disp_scale_a * disp_raw + self._disp_shift_b).clamp_min(0.0)
+        return torch.where(
+            disp_cal <= (1.0 / self.cfg.sky_far_m),
+            torch.full_like(disp_cal, float("inf")),
+            1.0 / disp_cal.clamp_min(1e-5),
+        )
 
     def _ensure_geometry(self, erp_w: int) -> None:
         if self._geom_erp_w == erp_w:
@@ -279,7 +299,7 @@ class SphericalVideoDepthEstimator:
         merged_r = torch.exp(merged_log)
         # Clamp sky/very-far distances smoothly to +inf so stereo disparity is strictly 0 on sky
         merged_r = torch.where(merged_r >= self.cfg.sky_far_m, torch.full_like(merged_r, float("inf")), merged_r)
-        return merged_r
+        return self.apply_calibration(merged_r)
 
     @torch.inference_mode()
     def process_window_step(

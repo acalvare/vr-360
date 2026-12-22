@@ -110,6 +110,12 @@ def test_spherical_video_depth_sliding_window_exact_count_and_radial_recovery() 
     assert seam_diff < 0.05
 
 
+    # Also verify clip-locked MoGe-2 disparity calibration (`disp_true = a * disp_vda + b`)
+    est.set_disparity_calibration(scale_a=4.0, shift_b=0.0)
+    d_scaled = est.apply_calibration(d_full)
+    assert float((d_scaled[:, 32:96, :] - 1.0).abs().max().item()) < 0.05
+
+
 def test_discover_and_nvenc_convert_10bit_av1_and_hevc(tmp_path: Path) -> None:
     """End-to-end streaming 10-bit NVENC AV1 & HEVC conversion + discovery filtering test."""
     if not torch.cuda.is_available():
@@ -195,6 +201,7 @@ def test_discover_and_nvenc_convert_10bit_av1_and_hevc(tmp_path: Path) -> None:
             work_width=1024,
             work_height=512,
             codec=codec,
+            moge_calibrate=False,
             eq_face_size=140,
             pole_face_size=140,
             depth_width=256,

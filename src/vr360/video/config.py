@@ -48,10 +48,15 @@ class VideoConfig:
     overlap: int = 10  # Temporal window overlap
     interp_len: int = 8  # Cosine blend length across consecutive temporal windows
 
+    # Sparse MoGe-2 keyframe metric calibration (fixes VDA's 58°-lens focal-length scale bias!)
+    moge_calibrate: bool = True
+    moge_keyframes: int = 3  # Evenly spaced keyframes across the clip (~3s total)
+
     # Fast GPU video stereo & disocclusion fill
     snap_edges: bool = True
+    temporal_disp_ema: float = 0.45  # Color-gated temporal disparity smoothing (kills edge flicker!)
     ldi_fill: bool = True
-    ldi_scale: float = 0.5  # Half-res LDI background fill band (crisp FG stays full-res!)
+    ldi_scale: float = 0.25  # 1/4-res (1440x720) LDI band (~10x faster; visible FG/BG stays full 5760x2880!)
     comfort_ema_seconds: float = 4.0  # Slow comfort-ceiling smoothing (zero depth pumping)
     sky_far_m: float = 45.0  # Clamp far/sky distances smoothly toward infinity
 

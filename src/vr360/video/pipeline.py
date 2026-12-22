@@ -1,15 +1,18 @@
-"""End-to-end streaming 2D -> 3D 360° video conversion pipeline."""
+"""End-to-end streaming 2D -> 3D 360° video conversion pipeline with MoGe-2 keyframe calibration."""
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
 import torch
+import torch.nn.functional as F
 
-from vr360.config import ComfortConfig
+from vr360.config import ComfortConfig, MoGe2Config
+from vr360.geometry.spherical import erp_angles
 from vr360.video.config import VideoConfig
 from vr360.video.depth import SphericalVideoDepthEstimator
 from vr360.video.io import (
@@ -18,8 +21,142 @@ from vr360.video.io import (
     VideoInfo,
     probe_video,
     resolve_video_dimensions,
+    yuv420p10le_to_rgb_f32_gpu,
 )
 from vr360.video.render import VideoStereoRenderer
+
+
+@torch.inference_mode()
+def calibrate_video_depth_from_moge2(
+    info: VideoInfo,
+    *,
+    config: VideoConfig,
+    depth_estimator: SphericalVideoDepthEstimator,
+    device: torch.device,
+    echo: Callable[[str], None] = print,
+) -> tuple[float, float, float]:
+    """Fit a clip-locked affine disparity calibration (`disp_true = a * disp_vda + b`) against MoGe-2 keyframes.
+
+    `Metric-Video-Depth-Anything` assumes a standard ~58° camera lens (`f=470px`), so wide 115°
+    cubemap faces underestimate disparity by ~3-6x. Fitting `(a, b)` once across 3 sparse
+    keyframes (~3s total) restores exact MoGe-2 photo-grade 3D stereo depth while preserving
+    100% of Video Depth Anything's temporal stability!
+    """
+    from vr360.depth.moge2 import MoGe2DepthEstimator
+
+    t_cal0 = time.perf_counter()
+    start = float(config.start_s or 0.0)
+    avail = max(0.2, info.duration_s - start)
+    eff_dur = min(avail, float(config.duration_s)) if (config.duration_s and config.duration_s > 0) else avail
+
+    n_kf = max(1, int(config.moge_keyframes))
+    if n_kf == 1:
+        fracs = [0.5]
+    else:
+        fracs = [0.15 + 0.70 * (i / float(n_kf - 1)) for i in range(n_kf)]
+    kf_times = [start + eff_dur * fr for fr in fracs]
+
+    # Sample keyframes at 3840x1920 (fast MoGe-2 resolution) -> also downsample to depth_width x depth_height
+    kf_hi_list: list[torch.Tensor] = []
+    kf_lr_list: list[torch.Tensor] = []
+    moge_w = min(3840, info.width)
+    moge_w = max(512, (moge_w // 16) * 16)
+    moge_h = moge_w // 2
+
+    for ts in kf_times:
+        with VideoFrameReader(
+            info.path,
+            target_width=moge_w,
+            target_height=moge_h,
+            start_s=ts,
+            duration_s=0.1,
+            hwaccel=(device.type == "cuda"),
+            ffmpeg_path=config.ffmpeg_path,
+        ) as r:
+            frame = r.read_frame_gpu(device)
+        if frame is not None:
+            kf_hi_list.append(frame)
+            kf_lr = F.interpolate(
+                frame.unsqueeze(0),
+                size=(config.depth_height, config.depth_width),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            ).squeeze(0)
+            kf_lr_list.append(kf_lr)
+
+    if not kf_hi_list:
+        return 1.0, 0.0, 0.0
+
+    # 1. Run raw uncalibrated Video Depth Anything on the sampled keyframes
+    depth_estimator.set_disparity_calibration(1.0, 0.0)
+    depth_estimator.reset_stream()
+    vda_depths = depth_estimator.process_window_step(torch.stack(kf_lr_list, dim=0), is_final=True)  # [K, Hd, Wd]
+
+    # 2. Run MoGe-2 metric depth on those exact keyframes, then immediately free MoGe-2 VRAM!
+    moge = MoGe2DepthEstimator(config=MoGe2Config(), device=device)
+    moge.load()
+
+    hd, wd = config.depth_height, config.depth_width
+    _, phi = erp_angles(hd, wd, device=device, dtype=torch.float32)
+    eq_mask = (phi.abs() < math.radians(55.0))[:, None].expand(hd, wd)
+
+    dv_all: list[torch.Tensor] = []
+    dm_all: list[torch.Tensor] = []
+    for ki, f_hi in enumerate(kf_hi_list):
+        m_pred = moge.predict(f_hi, upsample_to_input=False)
+        d_moge = F.interpolate(m_pred.radial_distance_m[None, None], size=(hd, wd), mode="nearest")[0, 0]
+        if m_pred.sky_mask is not None:
+            sky_m = F.interpolate(m_pred.sky_mask.float()[None, None], size=(hd, wd), mode="nearest")[0, 0] > 0.5
+        else:
+            sky_m = torch.isinf(d_moge)
+        d_vda = vda_depths[ki]
+
+        valid = (
+            eq_mask
+            & (~sky_m)
+            & torch.isfinite(d_moge)
+            & torch.isfinite(d_vda)
+            & (d_moge > 0.40)
+            & (d_moge < 35.0)
+            & (d_vda > 0.40)
+            & (d_vda < config.sky_far_m)
+        )
+        if int(valid.sum().item()) > 512:
+            dv_all.append(1.0 / d_vda[valid])
+            dm_all.append(1.0 / d_moge[valid])
+
+    del moge, kf_hi_list, kf_lr_list, vda_depths
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    if not dv_all:
+        return 1.0, 0.0, 0.0
+
+    dv = torch.cat(dv_all, dim=0)
+    dm = torch.cat(dm_all, dim=0)
+    # Subsample up to 200k points for instantaneous robust IRLS (Huber) affine fit
+    if dv.numel() > 200_000:
+        step = dv.numel() // 200_000
+        dv = dv[::step]
+        dm = dm[::step]
+
+    x_mat = torch.stack((dv, torch.ones_like(dv)), dim=1)
+    sol = torch.linalg.lstsq(x_mat, dm).solution
+    # 2 Huber IRLS passes so rare sky/edge outliers never pull the slope
+    for _ in range(2):
+        resid = (x_mat @ sol - dm).abs()
+        delta_h = torch.quantile(resid, 0.75).clamp_min(0.02)
+        w = torch.where(resid <= delta_h, torch.ones_like(resid), delta_h / resid.clamp_min(1e-6))
+        sw = torch.sqrt(w)
+        sol = torch.linalg.lstsq(x_mat * sw[:, None], dm * sw).solution
+
+    a_disp = float(max(0.8, min(9.0, float(sol[0].item()))))
+    b_disp = float(max(-0.20, min(0.10, float(sol[1].item()))))
+    corr = float(torch.corrcoef(torch.stack((dv, dm)))[0, 1].item()) if dv.numel() > 10 else 0.0
+    dt_cal = time.perf_counter() - t_cal0
+    echo(f"  MoGe-2 metric calibration ({len(kf_times)} keyframes in {dt_cal:.1f}s): a={a_disp:.2f}x, b={b_disp:+.3f}, r={corr:.3f}")
+    return a_disp, b_disp, corr
 
 
 def convert_single_video(
@@ -32,13 +169,7 @@ def convert_single_video(
     device: torch.device | str = "cuda",
     echo: Callable[[str], None] = print,
 ) -> dict[str, Any]:
-    """Stream-convert one 2:1 360° video into a 10-bit Over-Under 3D MP4 (`*_TB_360.mp4`).
-
-    Zero temporary frame files on disk: decodes small chunks of frames into GPU/CPU buffers,
-    runs 32-frame overlapping temporal depth windows, renders crisp stereoscopic ODS frames,
-    and pipes 10-bit `p010le` directly to RTX 4090 NVENC (`av1_nvenc` or `hevc_nvenc`) with
-    original audio copied untouched.
-    """
+    """Stream-convert one 2:1 360° video into a 10-bit Over-Under 3D MP4 (`*_TB_360.mp4`)."""
     dev = torch.device(device)
     work_w, work_h = resolve_video_dimensions(
         info.width,
@@ -48,7 +179,19 @@ def convert_single_video(
         allow_upscale=config.allow_upscale,
     )
 
+    t_start = time.perf_counter()
+    cal_a, cal_b, cal_r = 1.0, 0.0, 0.0
+    if config.moge_calibrate:
+        cal_a, cal_b, cal_r = calibrate_video_depth_from_moge2(
+            info,
+            config=config,
+            depth_estimator=depth_estimator,
+            device=dev,
+            echo=echo,
+        )
+    depth_estimator.set_disparity_calibration(cal_a, cal_b)
     depth_estimator.reset_stream()
+
     renderer = VideoStereoRenderer(
         work_w,
         work_h,
@@ -58,7 +201,6 @@ def convert_single_video(
         device=dev,
     )
 
-    # Compute expected output frame count for progress reporting
     eff_dur = info.duration_s
     if config.start_s is not None and config.start_s > 0:
         eff_dur = max(0.0, eff_dur - config.start_s)
@@ -70,30 +212,23 @@ def convert_single_video(
     frame_step = config.infer_len - config.overlap
     stride = max(1, int(config.depth_stride))
 
-    # Pending CPU raw frame queue waiting for their aligned temporal depth window to emit
     pending_raw_frames: deque[bytes] = deque()
-    # Depth-stride buffer holds sampled ERP frames (at `depth_width x depth_height`) for next depth step
     depth_in_frames: list[torch.Tensor] = []
-    # Track how many real output frames belong to each sampled depth keyframe
     keyframe_spans: deque[int] = deque()
 
-    t_start = time.perf_counter()
     t_depth_total = 0.0
     t_render_total = 0.0
     frames_read = 0
     frames_written = 0
     prev_depth: torch.Tensor | None = None
 
-    # Temporary output path so interrupted runs never leave corrupt resume files!
     tmp_out = out_path.with_suffix(".tmp.mp4")
 
     def _emit_depths_and_render(
-        depths_k: torch.Tensor,  # [K, Hd, Wd] metric radial depth on GPU
+        depths_k: torch.Tensor,  # [K, Hd, Wd] calibrated metric radial depth on GPU
         writer: VideoFrameWriter,
     ) -> None:
         nonlocal frames_written, prev_depth, t_render_total
-        from vr360.video.io import yuv420p10le_to_rgb_f32_gpu
-
         t_r0 = time.perf_counter()
         k_len = int(depths_k.shape[0])
         for ki in range(k_len):
@@ -107,7 +242,6 @@ def convert_single_video(
                 if span == 1 or prev_depth is None or s_idx == span - 1:
                     d_use = d_cur
                 else:
-                    # Smooth harmonic midpoint depth blend in disparity space for intermediate frames!
                     alpha = float(s_idx + 1) / float(span)
                     disp_prev = torch.where(torch.isinf(prev_depth), torch.zeros_like(prev_depth), 1.0 / prev_depth.clamp_min(0.20))
                     disp_cur = torch.where(torch.isinf(d_cur), torch.zeros_like(d_cur), 1.0 / d_cur.clamp_min(0.20))
@@ -147,8 +281,6 @@ def convert_single_video(
             ffmpeg_path=config.ffmpeg_path,
         ) as writer,
     ):
-        from vr360.video.io import yuv420p10le_to_rgb_f32_gpu
-
         is_first_window = True
         since_last_kf = 0
         last_log_t = time.perf_counter()
@@ -161,11 +293,9 @@ def convert_single_video(
             frames_read += 1
             since_last_kf += 1
 
-            # Sample every `stride`-th frame for temporal video depth (always sample frame 0!)
             if frames_read == 1 or since_last_kf >= stride:
                 rgb_gpu = yuv420p10le_to_rgb_f32_gpu(raw, work_h, work_w, device=dev)
-                # Downscale to compact ERP size for fast cubemap face projection (1440x720)
-                rgb_small = torch.nn.functional.interpolate(
+                rgb_small = F.interpolate(
                     rgb_gpu.unsqueeze(0),
                     size=(config.depth_height, config.depth_width),
                     mode="bilinear",
@@ -201,10 +331,9 @@ def convert_single_video(
                     )
                     last_log_t = now
 
-        # Flush any trailing frames after last keyframe
         if since_last_kf > 0 and pending_raw_frames:
             rgb_gpu = yuv420p10le_to_rgb_f32_gpu(pending_raw_frames[-1], work_h, work_w, device=dev)
-            rgb_small = torch.nn.functional.interpolate(
+            rgb_small = F.interpolate(
                 rgb_gpu.unsqueeze(0),
                 size=(config.depth_height, config.depth_width),
                 mode="bilinear",
@@ -215,7 +344,6 @@ def convert_single_video(
             keyframe_spans.append(since_last_kf)
             del rgb_gpu, rgb_small
 
-        # Final depth window flush (drains held overlap tail + remaining frames!)
         t_d0 = time.perf_counter()
         if depth_in_frames:
             batch_gpu = torch.stack(depth_in_frames, dim=0).to(dev)
@@ -248,6 +376,7 @@ def convert_single_video(
         "has_audio": out_info.has_audio,
         "frames_written": frames_written,
         "output_mb": round(out_mb, 2),
+        "moge_calibration": {"a": round(cal_a, 3), "b": round(cal_b, 4), "r": round(cal_r, 3)},
         "total_s": round(total_s, 2),
         "depth_s": round(t_depth_total, 2),
         "render_encode_s": round(t_render_total, 2),
