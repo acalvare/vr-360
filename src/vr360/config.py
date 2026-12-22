@@ -37,9 +37,9 @@ class ScaleConfig:
     cam_height_m: float = 1.60  # Default handheld X6 height
     floor_elev_min_deg: float = -75.0
     floor_elev_max_deg: float = -45.0
-    nadir_blend_start_deg: float = -72.0
+    nadir_blend_start_deg: float = -75.0  # Strictly inside mono pole cap (|phi| >= 75°)
     nadir_blend_end_deg: float = -78.0
-    sky_distance_m: float = 45.0
+    sky_distance_m: float = 50.0  # Aligned with ComfortConfig.far_infinity_m
     min_distance_m: float = 0.30
     fallback_median_distance_m: float = 3.0
 
@@ -63,15 +63,17 @@ class MattingConfig:
 
     enabled: bool = True
     model_id: str = "hustvl/vitmatte-base-composition-1k"
-    trimap_in_px_8k: int = 10  # Unknown band inward into FG (pixels at 8K width; protects ears/thin poles)
-    trimap_out_px_8k: int = 18  # Unknown band outward into BG (pixels at 8K width; catches wispy hair)
+    min_fg_disp: float = 0.22  # Depth-gate ViTMatte strictly to near/midground (d_fg <= 4.5 m)
+    trimap_in_px_8k: int = 4  # Tight inward band (protects ears/thin poles; relies on multi-level snapping)
+    trimap_out_px_8k: int = 10  # Focused outward band (catches wispy hair without grabbing distant dark heads)
     disp_jump_abs: float = 0.055
     disp_jump_rel: float = 0.16
     crop_size: int = 1024
     crop_overlap: int = 128
     crop_batch_size: int = 2
-    alpha_bg_cutoff: float = 0.04  # <= cutoff stays strictly on background depth (ZERO floating aura)
+    alpha_bg_cutoff: float = 0.11  # <= cutoff stays strictly on background depth (ZERO floating veil)
     alpha_fg_cutoff: float = 0.96  # >= cutoff stays opaque foreground
+    decontam_fade_end: float = 0.30  # Smoothly taper FG color decontamination back to raw RGB below this alpha
     fg_color_reg: float = 0.06  # Regularizer lambda in closed-form FG color solver (zero dark ringing)
     bf16: bool = True
 
@@ -137,7 +139,7 @@ class LDIConfig:
 class PipelineConfig:
     """Top-level configuration container."""
 
-    project_root: Path = field(default_factory=lambda: Path("/home/alexc/Workspace/vr360"))
+    project_root: Path = field(default_factory=lambda: Path(__file__).resolve().parents[2])
     comfort: ComfortConfig = field(default_factory=ComfortConfig)
     scale: ScaleConfig = field(default_factory=ScaleConfig)
     snapping: SnappingConfig = field(default_factory=SnappingConfig)

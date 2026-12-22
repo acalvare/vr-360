@@ -89,26 +89,126 @@ def _project_erp_to_view(
     return grid, in_fov, weight
 
 
-def _solve_circular_poisson_gpu(
-    init_log_d: torch.Tensor,  # [H, W]
-    gx_target: torch.Tensor,  # [H, W] target forward x-diff: u[:, x+1] - u[:, x] (circular)
-    gy_target: torch.Tensor,  # [H-1, W] target forward y-diff: u[y+1, :] - u[y, :]
-    valid_mask: torch.Tensor,  # [H, W] bool
-    anchor_weight: float = 0.015,
-    num_iters: int = 80,
-) -> torch.Tensor:
-    """Solve circular log-distance Poisson system on GPU via Conjugate Gradient.
+def _weighted_median_1d(vals: torch.Tensor, weights: torch.Tensor) -> float:
+    """Compute weighted median of 1D float tensors on GPU."""
+    order = torch.argsort(vals)
+    v_sorted = vals[order]
+    w_sorted = weights[order].clamp_min(0.0)
+    total = float(w_sorted.sum().item())
+    if total <= 1e-12:
+        return float(torch.median(vals).item())
+    cdf = torch.cumsum(w_sorted, dim=0)
+    idx = int(torch.searchsorted(cdf, 0.5 * total).clamp(0, v_sorted.numel() - 1).item())
+    return float(v_sorted[idx].item())
 
-    Minimizes:
-        ||D_x u - gx_target||^2 + ||D_y u - gy_target||^2 + anchor_weight * ||u - init_log_d||^2
-    with exact circular wrap in X (`wrap_x=True`) so +-180° is 100% seamless and metric scale
-    is strictly anchored to `init_log_d`!
+
+def _suppress_isolated_sky_pockets(
+    sky_mask: torch.Tensor,
+    *,
+    min_area_frac: float = 0.0015,
+) -> torch.Tensor:
+    """Remove tiny isolated backlit cave/canopy sky pockets while preserving real open sky.
+
+    Operates at 1/4 resolution with circular horizontal connectivity so components crossing
+    +-180° stay unified. Only removes small components (< min_area_frac of image) that do
+    NOT touch the zenith border (row 0) and are surrounded above and below by finite geometry.
+    """
+    if not bool(sky_mask.any()):
+        return sky_mask
+    import numpy as np
+    from scipy.ndimage import label as cc_label
+
+    mh, mw = sky_mask.shape
+    ds = 4 if mw >= 1024 else 1
+    sh, sw = max(1, mh // ds), max(1, mw // ds)
+    sm_lr = (
+        F.max_pool2d(sky_mask.float()[None, None], kernel_size=ds, stride=ds).squeeze(0).squeeze(0) > 0.5
+        if ds > 1
+        else sky_mask
+    )
+    sm_np = sm_lr.detach().cpu().numpy()
+    # Tile 2x horizontally to capture circular wrap across x=0 <-> x=sw-1 cleanly
+    tiled = np.concatenate((sm_np, sm_np), axis=1)
+    lbl, n_comp = cc_label(tiled)
+    if n_comp == 0:
+        return sky_mask
+
+    # Map each component id to its unique pixel count inside one period [0..sw)
+    lbl_left = lbl[:, :sw]
+    lbl_right = lbl[:, sw:]
+    # Union ids that touch across the wrap seam (column sw-1 <-> column sw)
+    parent = np.arange(n_comp + 1, dtype=np.int32)
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = int(parent[a])
+        return a
+
+    seam_a = lbl[:, sw - 1]
+    seam_b = lbl[:, sw]
+    for a, b in zip(seam_a, seam_b, strict=False):
+        if a > 0 and b > 0:
+            ra, rb = _find(int(a)), _find(int(b))
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+    # Also equate duplicate copies of wrapped components via left vs right half
+    both_m = (lbl_left > 0) & (lbl_right > 0)
+    if np.any(both_m):
+        for a, b in np.unique(np.stack((lbl_left[both_m], lbl_right[both_m]), axis=-1), axis=0):
+            ra, rb = _find(int(a)), _find(int(b))
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+
+    # Flatten union-find on lbl_left
+    lut = np.array([_find(i) for i in range(n_comp + 1)], dtype=np.int32)
+    comp = lut[lbl_left]
+    unique_ids, counts = np.unique(comp, return_counts=True)
+    min_px = max(4, int(round(min_area_frac * sh * sw)))
+    zenith_ids = set(np.unique(comp[0, :]).tolist())
+
+    drop_mask = np.zeros_like(sm_np, dtype=bool)
+    for cid, cnt in zip(unique_ids, counts, strict=False):
+        if cid == 0 or cid in zenith_ids:
+            continue
+        if cnt < min_px:
+            # Verify component actually has finite geometry above it (inside a cave/canopy)
+            ys = np.where(comp == cid)[0]
+            y_min = int(ys.min())
+            if y_min > 2:
+                drop_mask |= comp == cid
+
+    if not np.any(drop_mask):
+        return sky_mask
+
+    drop_t = torch.from_numpy(drop_mask).to(device=sky_mask.device, dtype=torch.float32)
+    if ds > 1:
+        drop_hr = F.interpolate(drop_t[None, None], size=(mh, mw), mode="nearest").squeeze(0).squeeze(0) > 0.5
+    else:
+        drop_hr = drop_t > 0.5
+    return sky_mask & (~drop_hr)
+
+
+def _solve_circular_poisson_single_level(
+    init_log_d: torch.Tensor,  # [H, W]
+    gx_target: torch.Tensor,  # [H, W]
+    gy_target: torch.Tensor,  # [H-1, W]
+    valid_mask: torch.Tensor,  # [H, W] bool
+    *,
+    anchor_weight: float = 5e-4,
+    num_iters: int = 40,
+    x0: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Solve sky-masked circular log-distance Poisson system on GPU via Conjugate Gradient.
+
+    Masks finite-difference edges strictly to valid-to-valid transitions so `sky_mask`
+    (`far_log`) is completely decoupled from finite mountain ridges and treetops!
     """
     w_valid = valid_mask.to(torch.float32)
+    ok_x = (valid_mask & torch.roll(valid_mask, shifts=-1, dims=1)).to(torch.float32)
+    ok_y = (valid_mask[:-1, :] & valid_mask[1:, :]).to(torch.float32)
 
     def _apply_div(px: torch.Tensor, py: torch.Tensor) -> torch.Tensor:
-        # Adjoint of forward differences: (D_x^T px)[x] = px[x-1] - px[x] (Wait: D_x u = u[x+1]-u[x]
-        # so <D_x u, px> = sum u[x] * (px[x-1] - px[x])).
         div_x = torch.roll(px, shifts=1, dims=1) - px
         div_y = torch.zeros_like(px)
         div_y[:-1, :] -= py
@@ -116,16 +216,14 @@ def _solve_circular_poisson_gpu(
         return div_x + div_y
 
     def _apply_A(u: torch.Tensor) -> torch.Tensor:
-        dx = torch.roll(u, shifts=-1, dims=1) - u
-        dy = u[1:, :] - u[:-1, :]
-        # Laplacian term D^T D u + gentle anchor to preserve global metric scale
+        dx = (torch.roll(u, shifts=-1, dims=1) - u) * ok_x
+        dy = (u[1:, :] - u[:-1, :]) * ok_y
         lap = _apply_div(dx, dy)
         return lap + anchor_weight * w_valid * u
 
-    # Right-hand side: D^T g + anchor_weight * w_valid * init_log_d
-    b = _apply_div(gx_target, gy_target) + anchor_weight * w_valid * init_log_d
+    b = _apply_div(gx_target * ok_x, gy_target * ok_y) + anchor_weight * w_valid * init_log_d
 
-    x = init_log_d.clone()
+    x = (init_log_d if x0 is None else x0).clone()
     r = b - _apply_A(x)
     p = r.clone()
     rs_old = float((r * r).sum().item())
@@ -149,6 +247,61 @@ def _solve_circular_poisson_gpu(
     return x
 
 
+def _solve_circular_poisson_gpu(
+    init_log_d: torch.Tensor,  # [H, W]
+    gx_target: torch.Tensor,  # [H, W] target forward x-diff: u[:, x+1] - u[:, x] (circular)
+    gy_target: torch.Tensor,  # [H-1, W] target forward y-diff: u[y+1, :] - u[y, :]
+    valid_mask: torch.Tensor,  # [H, W] bool
+    anchor_weight: float = 5e-4,
+    num_iters: int = 40,
+) -> torch.Tensor:
+    """3-level coarse-to-fine sky-masked circular Poisson solver on GPU (eliminates FOV seam arcs)."""
+    h, w = init_log_d.shape
+    if min(h, w) < 256:
+        return _solve_circular_poisson_single_level(
+            init_log_d, gx_target, gy_target, valid_mask, anchor_weight=anchor_weight, num_iters=num_iters
+        )
+
+    # Build 3-level hierarchy: 1/4 -> 1/2 -> 1x (scaling finite differences by downsample factor!)
+    scales = [4, 2, 1]
+    x_curr: torch.Tensor | None = None
+    for s in scales:
+        if s == 1:
+            init_s, gx_s, gy_s, vm_s = init_log_d, gx_target, gy_target, valid_mask
+            iters_s = num_iters
+        else:
+            vm_f = valid_mask.float()[None, None]
+            # Weighted area average of init_log_d over valid pixels
+            v_sum = F.avg_pool2d(vm_f, kernel_size=s, stride=s).squeeze(0).squeeze(0)
+            i_sum = F.avg_pool2d((init_log_d * valid_mask.float())[None, None], kernel_size=s, stride=s).squeeze(0).squeeze(0)
+            vm_s = v_sum > 0.25
+            init_s = torch.where(vm_s, i_sum / v_sum.clamp_min(1e-5), torch.zeros_like(i_sum))
+            # Scale gradients by factor `s` since each coarse pixel spans `s` fine pixels
+            gx_s = F.avg_pool2d(gx_target[None, None], kernel_size=s, stride=s).squeeze(0).squeeze(0) * float(s)
+            gy_full = F.pad(gy_target[None, None], (0, 0, 0, 1), mode="replicate")
+            gy_s = (F.avg_pool2d(gy_full, kernel_size=s, stride=s).squeeze(0).squeeze(0) * float(s))[:-1, :]
+            iters_s = num_iters + 15
+
+        if x_curr is not None:
+            x_up = F.interpolate(x_curr[None, None], size=init_s.shape, mode="bilinear", align_corners=False).squeeze(0).squeeze(0)
+            x0 = torch.where(vm_s, x_up, init_s)
+        else:
+            x0 = init_s
+
+        x_curr = _solve_circular_poisson_single_level(
+            init_s,
+            gx_s,
+            gy_s,
+            vm_s,
+            anchor_weight=anchor_weight,
+            num_iters=iters_s,
+            x0=x0,
+        )
+
+    assert x_curr is not None
+    return x_curr
+
+
 class MoGe2DepthEstimator:
     """Wrapper around `microsoft/moge-2-vitl` for metric spherical 360° panorama depth."""
 
@@ -160,11 +313,12 @@ class MoGe2DepthEstimator:
         config: MoGe2Config | None = None,
         *,
         device: torch.device | str = "cuda",
-        moge_repo_path: str | Path = Path("/home/alexc/Workspace/vr360/third_party/MoGe"),
+        moge_repo_path: str | Path | None = None,
     ) -> None:
         self.cfg = config or MoGe2Config()
         self.device = torch.device(device)
-        self.moge_repo_path = Path(moge_repo_path)
+        default_repo = Path(__file__).resolve().parents[3] / "third_party" / "MoGe"
+        self.moge_repo_path = Path(moge_repo_path) if moge_repo_path is not None else default_repo
         self._model: Any = None
 
     def load(self) -> Any:
@@ -246,10 +400,11 @@ class MoGe2DepthEstimator:
                 for bi, k in enumerate(range(start, end)):
                     cam_idx = indices[k]
                     fov_rad = math.radians(cams[cam_idx][2])
-                    # Mandatory explicit z -> r conversion (PLAN.md §2)
+                    # Mandatory explicit z -> r conversion (PLAN.md §2) + NaN sanitization
                     r_dist = planar_z_to_radial_r(z_depth[bi], fov_x_rad=fov_rad)
                     v_ok = mask_bin[bi] & torch.isfinite(r_dist) & (r_dist > 0.15) & (r_dist < 250.0)
-                    view_radial.append(r_dist.clamp(0.15, 250.0))
+                    r_safe = torch.nan_to_num(r_dist, nan=250.0, posinf=250.0, neginf=0.15).clamp(0.15, 250.0)
+                    view_radial.append(r_safe)
                     view_valid.append(v_ok)
 
         _infer_group(list(range(eq_count)), eq_vr, self.cfg.eq_resolution_level, self.cfg.eq_batch_size)
@@ -280,15 +435,16 @@ class MoGe2DepthEstimator:
             log_v = torch.log(view_radial[idx])[None, None]  # [1, 1, vr, vr]
             val_v = view_valid[idx].float()[None, None]
 
-            sampled_log = F.grid_sample(
-                log_v, grid, mode="bilinear", padding_mode="border", align_corners=False
+            # Mask-normalized bilinear projection: prevents 250 m sky pixels from bleeding
+            # into adjacent foreground silhouettes on 2x2 bilinear taps!
+            num_v = F.grid_sample(
+                log_v * val_v, grid, mode="bilinear", padding_mode="border", align_corners=False
             ).squeeze(0).squeeze(0)
-            sampled_val = (
-                F.grid_sample(
-                    val_v, grid, mode="nearest", padding_mode="border", align_corners=False
-                ).squeeze(0).squeeze(0)
-                > 0.5
-            ) & in_fov
+            den_v = F.grid_sample(
+                val_v, grid, mode="bilinear", padding_mode="border", align_corners=False
+            ).squeeze(0).squeeze(0)
+            sampled_val = (den_v > 0.25) & in_fov
+            sampled_log = torch.where(sampled_val, num_v / den_v.clamp_min(1e-5), torch.zeros_like(num_v))
 
             proj_cov_w.add_(weight)
             proj_sky_w.add_(torch.where(in_fov & (~sampled_val), weight, torch.zeros_like(weight)))
@@ -296,8 +452,7 @@ class MoGe2DepthEstimator:
             proj_valid.append(sampled_val)
             proj_w.append(torch.where(sampled_val, weight, torch.zeros_like(weight)))
 
-        # 4. Solve tiny 14x14 inter-view additive log-scale alignment (zero-mean -> preserves metric scale!)
-        # Subsample every 4th pixel for fast overlap statistics
+        # 4. Solve tiny 14x14 inter-view additive log-scale alignment anchored strictly to the 8 equatorial views
         A_mat = torch.zeros((n_views, n_views), device=dev, dtype=torch.float64)
         b_vec = torch.zeros((n_views,), device=dev, dtype=torch.float64)
         for i in range(n_views):
@@ -312,8 +467,9 @@ class MoGe2DepthEstimator:
                 wsum = float(wij.sum().item())
                 if wsum < 1e-6:
                     continue
-                # Robust median log difference on overlap
-                diff_ij = float(torch.median(proj_log_d[j][::4, ::4][ov] - li[ov]).item())
+                # Center-weighted median log difference on overlap (suppresses extreme corner drift)
+                diffs = proj_log_d[j][::4, ::4][ov] - li[ov]
+                diff_ij = _weighted_median_1d(diffs, wij.to(torch.float32))
                 A_mat[i, i] += wsum
                 A_mat[j, j] += wsum
                 A_mat[i, j] -= wsum
@@ -321,11 +477,15 @@ class MoGe2DepthEstimator:
                 b_vec[i] += wsum * diff_ij
                 b_vec[j] -= wsum * diff_ij
 
-        # Ridge prior toward 0 keeps MoGe-2's native metric scale intact
-        reg = max(1e-3, float(A_mat.diag().mean().item()) * 0.05)
-        A_mat.diagonal().add_(reg)
+        # Stronger ridge prior on equatorial views (0..7) than dome views (8..13), and pin zero-mean
+        # strictly to equatorial views so sky/ceiling dome outliers never bias horizon metric scale!
+        mean_diag = float(A_mat.diag().mean().item())
+        reg_eq = max(1e-3, mean_diag * 0.08)
+        reg_dome = max(1e-3, mean_diag * 0.02)
+        for i in range(n_views):
+            A_mat[i, i] += reg_eq if i < eq_count else reg_dome
         offsets = torch.linalg.solve(A_mat, b_vec).to(torch.float32)
-        offsets = offsets - offsets.mean()  # Strictly zero-mean -> exact metric scale preserved!
+        offsets = offsets - offsets[:eq_count].mean()
 
         # 5. Compute initial center-dominant weighted log-distance + target circular gradients
         num_log = torch.zeros((mh, mw), device=dev, dtype=torch.float32)
@@ -390,8 +550,11 @@ class MoGe2DepthEstimator:
             dark_night_sky = ((phi_deg > 8.0)[:, None]) & (max_rgb < 0.065) & (luma_std < 0.018)
             sky_mask = sky_mask | dark_night_sky
 
-        # Fill invalid water-reflection holes below horizon cleanly with circular isotropic fill
-        # before Poisson solve so water surface depth interpolates seamlessly!
+        # Physics guard 3: Suppress tiny isolated backlit sky pockets inside caves/foliage (e.g. photo 224)
+        sky_mask = _suppress_isolated_sky_pockets(sky_mask, min_area_frac=0.0015)
+
+        # Fill invalid water-reflection / suppressed-pocket holes cleanly with circular isotropic fill
+        # before Poisson solve so depth interpolates seamlessly!
         far_log = math.log(60.0)
         if bool(((~any_valid) & (~sky_mask)).any()):
             tmp_log = torch.where(any_valid, num_log / den_w.clamp_min(1e-6), torch.zeros_like(num_log))
@@ -409,23 +572,25 @@ class MoGe2DepthEstimator:
                 tmp_log = torch.where(fill_here, nb_l / nb_m.clamp_min(1e-5), tmp_log)
                 tmp_m = torch.where(fill_here, torch.ones_like(tmp_m), tmp_m)
             init_log = torch.where(tmp_m > 0.5, tmp_log, torch.full_like(num_log, far_log))
+            valid_solve = (tmp_m > 0.5) & (~sky_mask)
         else:
             init_log = torch.where(any_valid, num_log / den_w.clamp_min(1e-6), torch.full_like(num_log, far_log))
+            valid_solve = any_valid & (~sky_mask)
         gx_target = torch.where(den_gx > 1e-6, num_gx / den_gx.clamp_min(1e-6), torch.zeros_like(num_gx))
         gy_target = torch.where(den_gy > 1e-6, num_gy / den_gy.clamp_min(1e-6), torch.zeros_like(num_gy))
 
-        # 6. Fast GPU circular Poisson solve (wrap_x=True)
+        # 6. Fast GPU 3-level multigrid sky-masked circular Poisson solve (wrap_x=True)
         merged_log = _solve_circular_poisson_gpu(
             init_log,
             gx_target,
             gy_target,
-            any_valid & (~sky_mask),
-            anchor_weight=0.02,
-            num_iters=80,
+            valid_solve,
+            anchor_weight=5e-4,
+            num_iters=40,
         )
-        # Re-anchor exact global median log-scale against init_log on valid pixels (zero drift!)
-        if bool(any_valid.any()):
-            drift = torch.median((init_log - merged_log)[any_valid])
+        # Re-anchor exact global median log-scale strictly on finite non-sky valid pixels!
+        if bool(valid_solve.any()):
+            drift = torch.median((init_log - merged_log)[valid_solve])
             merged_log = merged_log + drift
 
         radial_lr = torch.exp(merged_log.clamp(math.log(0.15), math.log(250.0)))

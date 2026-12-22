@@ -202,8 +202,14 @@ def enforce_circular_seam_continuity(
     radial_m: torch.Tensor,
     *,
     blend_width_px: int = 16,
+    max_seam_log_gap: float = 0.30,
 ) -> torch.Tensor:
-    """Remove any residual depth step across the +-180° wrap seam (x=0 <-> x=W-1)."""
+    """Remove subtle residual depth mismatch across +-180° without destroying real occlusion cliffs.
+
+    Strictly skips rows where either side is sky (+inf) OR where |log(d[:,0]) - log(d[:,-1])|
+    exceeds `max_seam_log_gap` (indicating a genuine foreground/background silhouette landing
+    right on the wrap seam).
+    """
     _, w = radial_m.shape
     bw = min(blend_width_px, w // 16)
     if bw < 2:
@@ -214,15 +220,18 @@ def enforce_circular_seam_continuity(
     d_fin = torch.where(is_inf, torch.full_like(d, 100.0), d.clamp_min(1e-3))
     log_d = torch.log(d_fin)
 
-    # Measure seam mismatch across the boundary (x=0 vs x=W-1)
     edge_diff = log_d[:, 0] - log_d[:, -1]  # [H]
-    # Distribute +-half the residual smoothly over `bw` pixels on each side of the seam
+    smooth_row = (~is_inf[:, 0]) & (~is_inf[:, -1]) & (torch.abs(edge_diff) < max_seam_log_gap)
+    if not bool(smooth_row.any()):
+        return radial_m
+
+    eff_diff = torch.where(smooth_row, edge_diff, torch.zeros_like(edge_diff))
     ramp = torch.linspace(1.0, 0.0, bw, device=d.device, dtype=torch.float32)[None, :]  # [1, bw]
     smooth_ramp = 0.5 * (1.0 - torch.cos(math.pi * ramp))  # C1 cosine ramp: 1 at seam, 0 at bw
 
     log_d = log_d.clone()
-    log_d[:, :bw] -= 0.5 * edge_diff[:, None] * smooth_ramp
-    log_d[:, -bw:] += 0.5 * edge_diff[:, None] * torch.flip(smooth_ramp, dims=[1])
+    log_d[:, :bw] -= 0.5 * eff_diff[:, None] * smooth_ramp
+    log_d[:, -bw:] += 0.5 * eff_diff[:, None] * torch.flip(smooth_ramp, dims=[1])
 
     out = torch.exp(log_d)
     return torch.where(is_inf, torch.full_like(out, float("inf")), out)
@@ -296,15 +305,23 @@ def calibrate_metric_depth(
             )
         sky_mask = sky_mask | sm
 
-    # 5. Nadir cap cleanup: force nadir selfie-stick/logo patch smoothly onto fitted ground plane
-    # Infer actual fitted camera height from the final calibrated floor band
+    # 5. Nadir cap cleanup: force nadir selfie-stick/logo patch smoothly onto the LOCAL floor height
+    # Measure local nadir height directly from the -68°..-78° ring around nadir so boat/overlook
+    # decks never inherit a bogus 3.5 m pit from a rejected far-water floor_scale!
     fitted_h = cfg.cam_height_m
-    if floor_diag.get("floor_valid") and floor_conf >= 0.25:
-        fitted_h = max(0.5, min(3.5, cfg.cam_height_m * (scale_factor / max(floor_scale, 1e-6))))
+    nadir_ring = (phi >= math.radians(-78.0)) & (phi <= math.radians(-68.0))
+    if bool(nadir_ring.any()):
+        ring_d = radial_m[nadir_ring]
+        ring_y = ring_d * (-torch.sin(phi[nadir_ring]))[:, None]
+        ring_ok = torch.isfinite(ring_y) & (~sky_mask[nadir_ring]) & (ring_y > 0.25) & (ring_y < 6.0)
+        if int(ring_ok.sum().item()) >= 64:
+            fitted_h = max(0.45, min(2.5, float(torch.median(ring_y[ring_ok]).item())))
+        elif floor_diag.get("floor_valid") and floor_conf >= 0.45 and 0.65 <= floor_scale <= 1.55:
+            fitted_h = max(0.45, min(2.5, cfg.cam_height_m * (scale_factor / max(floor_scale, 1e-6))))
 
     neg_sin_phi = (-torch.sin(phi)).clamp_min(0.15)
     d_ground_nadir = (fitted_h / neg_sin_phi)[:, None].expand(h, w)
-    # Blend weight = 0 above nadir_blend_start_deg (-72°), 1 below nadir_blend_end_deg (-78°)
+    # Blend weight = 0 above nadir_blend_start_deg (-75°), 1 below nadir_blend_end_deg (-80°)
     nadir_w = smoothstep(
         math.radians(-cfg.nadir_blend_start_deg),
         math.radians(-cfg.nadir_blend_end_deg),
@@ -330,8 +347,10 @@ def calibrate_metric_depth(
     sky_mask = sky_mask & (phi[:, None] > math.radians(-65.0))
     radial_clean = torch.where(sky_mask, torch.full_like(radial_clean, float("inf")), radial_clean)
 
-    # 6. Enforce exact circular seam continuity across +-180°
-    radial_clean = enforce_circular_seam_continuity(radial_clean, blend_width_px=max(8, w // 128))
+    # 6. Enforce circular seam continuity ONLY for non-metric/non-circular models (MoGe-2 is already
+    #    natively circular via wrap_x Poisson + yaw=-180° view, and gated against real cliffs!).
+    if not is_already_metric:
+        radial_clean = enforce_circular_seam_continuity(radial_clean, blend_width_px=max(8, w // 128))
 
     finite_vals = radial_clean[torch.isfinite(radial_clean)]
     if finite_vals.numel() > 0:
