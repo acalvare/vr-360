@@ -1,0 +1,214 @@
+"""Tests for the 10-bit 2D -> 3D 360° Over-Under video pipeline (I/O, cubemap depth, NVENC)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from vr360.geometry.spherical import radial_r_to_planar_z
+from vr360.video.config import VideoConfig
+from vr360.video.depth import SphericalVideoDepthEstimator
+from vr360.video.io import (
+    discover_erp_videos,
+    find_ffmpeg,
+    probe_video,
+    resolve_video_dimensions,
+    rgb_f32_to_p010le_gpu,
+    yuv420p10le_to_rgb_f32_gpu,
+)
+from vr360.video.pipeline import convert_single_video
+
+
+def test_bt709_10bit_yuv_p010_roundtrip_accuracy() -> None:
+    """Verify exact ITU-R BT.709 10-bit RGB -> P010LE -> YUV420P10LE -> RGB roundtrip precision."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    h, w = 64, 128
+    # Smooth color ramps (avoids 4:2:0 sharp-edge chroma subsampling error)
+    yy = torch.linspace(0.05, 0.95, h, device=device)[:, None].expand(h, w)
+    xx = torch.linspace(0.05, 0.95, w, device=device)[None, :].expand(h, w)
+    top_rgb = torch.stack((xx, yy, 1.0 - 0.5 * (xx + yy)), dim=0)
+    bot_rgb = torch.stack((1.0 - xx, 0.5 * yy + 0.25, xx), dim=0)
+
+    p010_bytes = rgb_f32_to_p010le_gpu(top_rgb, bot_rgb)
+    tb_h = 2 * h
+    arr = np.frombuffer(p010_bytes, dtype="<u2")
+    y_p010 = arr[: tb_h * w].reshape(tb_h, w)
+    uv_p010 = arr[tb_h * w :].reshape(tb_h // 2, w)
+
+    # Convert P010LE (MSB-aligned, interleaved UV) -> YUV420P10LE (LSB-aligned, planar U, V) for top eye
+    y_top = (y_p010[:h] >> 6).astype("<u2")
+    u_top = (uv_p010[: h // 2, 0::2] >> 6).astype("<u2")
+    v_top = (uv_p010[: h // 2, 1::2] >> 6).astype("<u2")
+    rec_top = yuv420p10le_to_rgb_f32_gpu(y_top.tobytes() + u_top.tobytes() + v_top.tobytes(), h, w, device=device)
+
+    interior_err = float((rec_top[:, 2:-2, 2:-2] - top_rgb[:, 2:-2, 2:-2]).abs().max().item())
+    max_err = float((rec_top - top_rgb).abs().max().item())
+    assert interior_err < 0.003, f"BT.709 10-bit interior roundtrip error too large: {interior_err:.5f}"
+    assert max_err < 0.015, f"BT.709 10-bit border roundtrip error too large: {max_err:.5f}"
+
+
+def test_resolve_video_dimensions_quest3_and_pcvr() -> None:
+    """Verify Quest 3 (5760x5760 cap) and PCVR (7680x7680 cap, native 6K preserved) resolution sizing."""
+    # Quest 3 preset: 8K and 6K both cap cleanly to 5760x2880 (5760x5760 TB)
+    assert resolve_video_dimensions(7680, 3840, max_width=5760, max_height=2880) == (5760, 2880)
+    assert resolve_video_dimensions(6016, 3008, max_width=5760, max_height=2880) == (5760, 2880)
+
+    # PCVR preset: 8K stays full 7680x3840 (7680x7680 TB), while 6K stays exact native 6016x3008!
+    assert resolve_video_dimensions(7680, 3840, max_width=7680, max_height=3840) == (7680, 3840)
+    assert resolve_video_dimensions(6016, 3008, max_width=7680, max_height=3840) == (6016, 3008)
+
+    # Opt-in allow_upscale upscales 6K to 8K PCVR cap
+    assert resolve_video_dimensions(6016, 3008, max_width=7680, max_height=3840, allow_upscale=True) == (7680, 3840)
+
+
+def test_spherical_video_depth_sliding_window_exact_count_and_radial_recovery() -> None:
+    """Verify 6-face cubemap z->r conversion, exact 60-frame sliding-window count, and ±180° wrap continuity."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cfg = VideoConfig(
+        eq_face_size=140,
+        pole_face_size=140,
+        depth_width=256,
+        depth_height=128,
+        infer_len=32,
+        overlap=10,
+        interp_len=8,
+    )
+
+    # Stub Metric-Video-Depth-Anything returning exact planar z for a constant 4.0 m sphere!
+    class _SphereStubModel:
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            b, t, _, h, w = x.shape
+            fov_deg = cfg.eq_fov_deg if h == 140 else cfg.pole_fov_deg
+            r_const = torch.full((h, w), 4.0, device=x.device, dtype=torch.float32)
+            # Note: eq_face_size == pole_face_size == 140 here, use eq_fov for equatorial faces
+            z = radial_r_to_planar_z(r_const, fov_x_rad=float(np.deg2rad(fov_deg)))
+            return z[None, None].expand(b, t, -1, -1)
+
+    est = SphericalVideoDepthEstimator(config=cfg, device=device, model=_SphereStubModel())
+    est.reset_stream()
+
+    # Stream 60 frames in 3 chunks: 32 + 22 + 6 (exact VDA window schedule!)
+    f_all = torch.rand((60, 3, 128, 256), device=device, dtype=torch.float32)
+    d0 = est.process_window_step(f_all[:32], is_final=False)
+    d1 = est.process_window_step(f_all[32:54], is_final=False)
+    d2 = est.process_window_step(f_all[54:60], is_final=True)
+
+    assert d0.shape == (24, 128, 256)
+    assert d1.shape == (22, 128, 256)
+    assert d2.shape == (14, 128, 256)
+    d_full = torch.cat((d0, d1, d2), dim=0)
+    assert d_full.shape == (60, 128, 256)
+
+    # Equatorial band (rows 32..96) must recover ~4.0 m seamlessly including across x=0 <-> x=W-1!
+    eq_band = d_full[:, 32:96, :]
+    assert float((eq_band - 4.0).abs().max().item()) < 0.15
+    seam_diff = float((eq_band[:, :, 0] - eq_band[:, :, -1]).abs().max().item())
+    assert seam_diff < 0.05
+
+
+def test_discover_and_nvenc_convert_10bit_av1_and_hevc(tmp_path: Path) -> None:
+    """End-to-end streaming 10-bit NVENC AV1 & HEVC conversion + discovery filtering test."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA NVENC required")
+    ffmpeg = find_ffmpeg()
+
+    in_dir = tmp_path / "in_vids"
+    in_dir.mkdir()
+    src_erp = in_dir / "clip_360.mp4"
+    src_flat = in_dir / "flat_16x9.mp4"
+    src_done = in_dir / "already_TB_360.mp4"
+    raw_insv = in_dir / "raw_cam.insv"
+    raw_insv.write_bytes(b"insv-stub")
+
+    # Generate tiny 12-frame synthetic 10-bit 2:1 HEVC clip with stereo AAC audio + flat 16:9 clip
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1024x512:rate=50:duration=0.24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.24",
+            "-c:v",
+            "hevc_nvenc",
+            "-profile:v",
+            "main10",
+            "-pix_fmt",
+            "p010le",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-c:a",
+            "aac",
+            str(src_erp),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=0.2",
+            "-c:v",
+            "hevc_nvenc",
+            str(src_flat),
+        ],
+        check=True,
+    )
+    src_done.write_bytes(src_erp.read_bytes())
+
+    valid, skipped = discover_erp_videos(in_dir, recursive=True)
+    assert [v.path for v in valid] == [src_erp]
+    skipped_map = {p: reason for p, reason in skipped}
+    assert src_flat in skipped_map and "not 2:1" in skipped_map[src_flat]
+    assert src_done in skipped_map and "already a stereo" in skipped_map[src_done]
+    assert raw_insv in skipped_map and ".insv" in skipped_map[raw_insv]
+
+    class _FastStubDepth:
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            b, t, _, h, w = x.shape
+            return torch.full((b, t, h, w), 3.0, device=x.device, dtype=torch.float32)
+
+    info = valid[0]
+    for codec, expected_codec in (("av1", "av1"), ("hevc", "hevc")):
+        vcfg = VideoConfig(
+            work_width=1024,
+            work_height=512,
+            codec=codec,
+            eq_face_size=140,
+            pole_face_size=140,
+            depth_width=256,
+            depth_height=128,
+            depth_stride=2,
+        )
+        est = SphericalVideoDepthEstimator(config=vcfg, device="cuda", model=_FastStubDepth())
+        out_mp4 = tmp_path / f"out_{codec}_TB_360.mp4"
+        stats = convert_single_video(info, out_mp4, config=vcfg, depth_estimator=est, device="cuda", echo=lambda _: None)
+
+        assert stats["frames_written"] == 12
+        out_info = probe_video(out_mp4)
+        assert (out_info.width, out_info.height) == (1024, 1024)
+        assert out_info.codec_name == expected_codec
+        assert out_info.pix_fmt == "yuv420p10le"
+        assert out_info.has_audio is True
+        assert abs(out_info.fps - 50.0) < 0.05

@@ -1232,5 +1232,157 @@ def bakeoff(
     click.echo(f"Done! Quest 3 outputs ready in:\n  {out_da2}\n  {out_moge2}\n  {out_cmp}")
 
 
+@main.command("convert-video")
+@click.option(
+    "--input-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=Path("input/videos"),
+    show_default=True,
+)
+@click.option(
+    "--output-dir",
+    type=click.Path(path_type=Path),
+    default=Path("output/videos_3d"),
+    show_default=True,
+)
+@click.option(
+    "--preset",
+    type=click.Choice(["quest3", "pcvr"]),
+    default="quest3",
+    show_default=True,
+    help="quest3 = 5760x5760 max (smooth Skybox 50/60fps); pcvr = 7680x7680 max (native 8K/6K).",
+)
+@click.option("--width", type=int, default=None, help="Optional per-eye ERP width override (overrides --preset).")
+@click.option("--height", type=int, default=None, help="Optional per-eye ERP height (defaults to width // 2).")
+@click.option("--allow-upscale", is_flag=True, default=False, help="Upscale 6K videos past native resolution.")
+@click.option(
+    "--codec",
+    type=click.Choice(["av1", "hevc"]),
+    default="av1",
+    show_default=True,
+    help="10-bit NVENC output codec (av1 = smaller & Quest 3 native; hevc = Main 10 hvc1).",
+)
+@click.option(
+    "--encoder",
+    type=click.Choice(["vitl", "vits"]),
+    default="vitl",
+    show_default=True,
+    help="Metric Video Depth Anything size (vitl = sharpest; vits = ~5x faster for long batches).",
+)
+@click.option(
+    "--depth-stride",
+    type=click.IntRange(1, 4),
+    default=1,
+    show_default=True,
+    help="Run video depth every N frames (1 = full rate; 2 = 2x faster on 50/60fps via midpoint blend).",
+)
+@click.option("--start", "start_s", type=float, default=None, help="Optional trim start time in seconds.")
+@click.option("--duration", "duration_s", type=float, default=None, help="Optional trim duration in seconds.")
+@click.option("--recursive/--no-recursive", default=True, show_default=True, help="Mirror nested input subfolders.")
+@click.option("--resume/--overwrite", default=True, show_default=True, help="Skip clips already converted in output.")
+@click.option("--clip", type=str, default="", help="Optional substring filter to convert specific clip(s).")
+@click.option("--limit", type=int, default=0)
+def convert_video(
+    input_dir: Path,
+    output_dir: Path,
+    preset: str,
+    width: int | None,
+    height: int | None,
+    allow_upscale: bool,
+    codec: str,
+    encoder: str,
+    depth_stride: int,
+    start_s: float | None,
+    duration_s: float | None,
+    recursive: bool,
+    resume: bool,
+    clip: str,
+    limit: int,
+) -> None:
+    """Convert Insta360 2:1 360° MP4 videos into 10-bit Over-Under 3D MP4s (*_TB_360.mp4)."""
+    from vr360.video.config import VIDEO_PRESETS, VideoConfig
+    from vr360.video.depth import SphericalVideoDepthEstimator
+    from vr360.video.io import discover_erp_videos, resolve_video_dimensions
+    from vr360.video.pipeline import convert_single_video
+
+    p_w, p_h = VIDEO_PRESETS[preset]
+    eff_w = p_w if width is None else width
+    eff_h = (eff_w // 2 if height is None else height) if width is not None else (p_h if height is None else height)
+    if eff_w < 512 or eff_w != 2 * eff_h:
+        raise click.ClickException(f"Target per-eye video dimensions must be 2:1 with width >= 512, got {eff_w}x{eff_h}")
+
+    discovered, skipped_files = discover_erp_videos(input_dir, recursive=recursive)
+    for sp, reason in skipped_files:
+        click.echo(f"  [skip] {sp.relative_to(input_dir)}: {reason}")
+
+    if clip:
+        discovered = [info for info in discovered if clip in str(info.path.relative_to(input_dir))]
+    if limit > 0:
+        discovered = discovered[:limit]
+    if not discovered:
+        raise click.ClickException(f"No matching 2:1 equirectangular videos found in {input_dir}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    vcfg = VideoConfig(
+        work_width=eff_w,
+        work_height=eff_h,
+        allow_upscale=allow_upscale,
+        codec=codec,
+        encoder=encoder,
+        depth_stride=depth_stride,
+        start_s=start_s,
+        duration_s=duration_s,
+    )
+
+    todo = []
+    skipped_existing = 0
+    for info in discovered:
+        rel_parent = info.path.relative_to(input_dir).parent
+        out_mp4 = output_dir / rel_parent / f"{info.path.stem}{vcfg.output_suffix}"
+        if resume and out_mp4.exists() and out_mp4.stat().st_size > 0:
+            skipped_existing += 1
+            continue
+        todo.append((info, out_mp4))
+
+    if skipped_existing > 0:
+        click.echo(f"Skipping {skipped_existing} already-converted video(s) (--resume). Use --overwrite to re-render.")
+    if not todo:
+        click.echo("All matching 360° videos are already converted!")
+        return
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    click.echo(
+        f"Loading Metric-Video-Depth-Anything ({encoder.upper()}) on {device} "
+        f"[preset={preset}, max={eff_w}x{eff_h * 2}, codec={codec.upper()} 10-bit]..."
+    )
+    depth_est = SphericalVideoDepthEstimator(config=vcfg, device=device)
+    depth_est.load()
+
+    for idx, (info, out_mp4) in enumerate(todo, start=1):
+        tw, th = resolve_video_dimensions(
+            info.width, info.height, max_width=eff_w, max_height=eff_h, allow_upscale=allow_upscale
+        )
+        click.echo(
+            f"[{idx}/{len(todo)}] {info.path.relative_to(input_dir)} "
+            f"({info.width}x{info.height} @ {info.fps:.2f}fps -> {tw}x{th * 2} {codec.upper()} 10-bit)"
+        )
+        stats = convert_single_video(
+            info,
+            out_mp4,
+            config=vcfg,
+            depth_estimator=depth_est,
+            comfort_cfg=ComfortConfig(),
+            device=device,
+            echo=click.echo,
+        )
+        click.echo(
+            f"  done: {out_mp4.relative_to(output_dir)} ({stats['output_mb']:.1f} MB, "
+            f"{stats['frames_written']} frames in {stats['total_s']:.1f}s -> {stats['effective_fps']:.2f} fps | "
+            f"depth={stats['depth_s']:.1f}s render+enc={stats['render_encode_s']:.1f}s)"
+        )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+
 if __name__ == "__main__":
     main()
