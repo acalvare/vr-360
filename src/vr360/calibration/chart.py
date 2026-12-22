@@ -141,15 +141,15 @@ def _draw_base_grid(width: int, height: int) -> Image.Image:
         lw = max(3, width // 2048) if is_eq else max(1, width // 4096)
         draw.line([(0, y), (width - 1, y)], fill=col, width=lw)
 
-    # Elevation pole-fade guide rings: +-60°, +-75°, +-85°
+    # Elevation pole-fade guide rings: +-50°, +-62.5°, +-75° (matches locked-in Quest 3 comfort)
     font_ring = _load_font(max(18, width // 190))
     ring_specs = [
-        (60, (240, 200, 40), "+60° POLE FADE START"),
-        (75, (255, 128, 30), "+75° POLE FADING"),
-        (85, (60, 220, 255), "+85° MONO CAP (0 DISP)"),
-        (-60, (240, 200, 40), "-60° POLE FADE START"),
-        (-75, (255, 128, 30), "-75° POLE FADING"),
-        (-85, (60, 220, 255), "-85° MONO CAP (0 DISP)"),
+        (50.0, (240, 200, 40), "+50° POLE FADE START"),
+        (62.5, (255, 128, 30), "+62.5° POLE FADING (50%)"),
+        (75.0, (60, 220, 255), "+75° MONO CAP (0 DISP)"),
+        (-50.0, (240, 200, 40), "-50° POLE FADE START"),
+        (-62.5, (255, 128, 30), "-62.5° POLE FADING (50%)"),
+        (-75.0, (60, 220, 255), "-75° MONO CAP (0 DISP)"),
     ]
     ring_w = max(3, width // 1600)
     for lat_deg, color, label in ring_specs:
@@ -496,11 +496,11 @@ def generate_calibration_panoramas(
             apply_pole_fade=True,
         )
 
-    # 5. Pole-fade test targets at +-60°, +-70°, +-75°, +-85° (d=1.5 m, smoothstep pole merge)
+    # 5. Pole-fade test targets at +-50°, +-62.5°, +-75°, +-85° (d=1.5 m, smoothstep pole merge)
     mk_w = max(160, int(width * 0.042))
     mk_h = max(56, int(height * 0.022))
-    for lat_deg in (60.0, 70.0, 75.0, 85.0, -60.0, -70.0, -75.0, -85.0):
-        marker = _make_pole_fade_marker(mk_w, mk_h, f"{lat_deg:+.0f}° (1.5m)")
+    for lat_deg in (50.0, 62.5, 75.0, 85.0, -50.0, -62.5, -75.0, -85.0):
+        marker = _make_pole_fade_marker(mk_w, mk_h, f"{lat_deg:+.1f}° (1.5m)")
         _composite_circular_shifted(
             left_arr,
             right_arr,

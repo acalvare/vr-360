@@ -1,14 +1,16 @@
-"""Crack-free GPU per-row 1D & two-layer LDI ODS warp renderer (M0–M3).
+"""Crack-free GPU per-row 1D & 2-pass premultiplied LDI ODS warp renderer (M0–M3).
 
 Implements vectorized PyTorch CUDA z-buffered 1D interval rasterization per scanline:
-- Zero single-pixel cracks on continuous surfaces
+- Zero single-pixel cracks on continuous surfaces & foreshortened slopes
+- Zero GPU->CPU sync stalls inside scanline rasterization loops (scatter_reduce_ throughout)
 - Exact circular horizontal wrap across the +-180° equirectangular seam
-- Exact min-depth z-buffering (foreground strictly occludes background)
-- Exact sub-pixel linear RGB / RGBA sampling
-- Two-layer LDI compositing (`render_ods_ldi`): renders shared source-space Layer 1
-  (inpainted occluded background) first, then composites Layer 0 (foreground + soft
-  boundary alpha) cleanly over it — zero cracks, zero stretched gaps, zero binocular
-  rivalry behind thin occluders, and < 0.5 s re-renders on RTX 4090!
+- Exact sub-pixel linear RGB / RGBA sampling + sub-pixel endpoint coverage anti-aliasing
+- 2-Pass Premultiplied Layer-0 LDI compositing (`render_ods_ldi`):
+  - Layer 1 renders shared source-space inpainted background first
+  - Layer 0 Pass 1 renders opaque core (`alpha >= 0.90`) + sub-pixel silhouette endpoint AA
+  - Layer 0 Pass 2 renders premultiplied soft fringe (`0 < alpha < 0.95`) strictly over closer
+    surfaces (`z_fringe < 0.95 * z_pass1`), eliminating 3-layer X-ray halos when a foreground
+    soft rim shifts over a midground object!
 """
 
 from __future__ import annotations
@@ -53,25 +55,23 @@ def _fill_disocclusions_background(
     valid: torch.Tensor,
 ) -> torch.Tensor:
     """Fill uncovered horizontal gaps using the farther (background) adjacent boundary pixel."""
-    if bool(valid.all()):
-        return src_x
-
     h, w = valid.shape
     device = valid.device
-    col = torch.arange(w, device=device, dtype=torch.long)[None, :].expand(h, w)
+    col = torch.arange(w, device=device, dtype=torch.int32)[None, :].expand(h, w)
 
     valid2 = torch.cat((valid, valid), dim=1)
-    col2 = torch.arange(2 * w, device=device, dtype=torch.long)[None, :].expand(h, 2 * w)
+    col2 = torch.arange(2 * w, device=device, dtype=torch.int32)[None, :].expand(h, 2 * w)
+    neg1 = torch.full((h, 2 * w), -1, device=device, dtype=torch.int32)
 
-    left_cand = torch.where(valid2, col2, torch.full_like(col2, -1))
+    left_cand = torch.where(valid2, col2, neg1)
     left_idx2, _ = torch.cummax(left_cand, dim=1)
-    left_idx = (left_idx2[:, w:] % w).clamp_min(0)
+    left_idx = (left_idx2[:, w:] % w).clamp_min(0).to(torch.long)
 
     valid2_rev = torch.flip(valid2, dims=[1])
-    right_cand_rev = torch.where(valid2_rev, col2, torch.full_like(col2, -1))
+    right_cand_rev = torch.where(valid2_rev, col2, neg1)
     right_idx2_rev, _ = torch.cummax(right_cand_rev, dim=1)
     right_idx2 = (2 * w - 1) - torch.flip(right_idx2_rev, dims=[1])
-    right_idx = (right_idx2[:, :w] % w).clamp_min(0)
+    right_idx = (right_idx2[:, :w] % w).clamp_min(0).to(torch.long)
 
     z_left = torch.gather(z_buf, 1, left_idx)
     z_right = torch.gather(z_buf, 1, right_idx)
@@ -88,49 +88,52 @@ def _fill_disocclusions_background(
     return torch.where(valid, src_x, filled_x)
 
 
-def _warp_single_eye_1d(
-    feat: torch.Tensor,  # [C, H, W] (C=3 for RGB, C=4 for RGBA)
-    radial_distance: torch.Tensor,
-    signed_shift_px: torch.Tensor,
+def _warp_single_eye_1d_detailed(
+    feat: torch.Tensor,  # [C, H, W]
+    radial_distance: torch.Tensor,  # [H, W]
+    signed_shift_px: torch.Tensor,  # [H, W]
     *,
+    src_valid_mask: torch.Tensor | None = None,  # [H, W] bool (optional subset of source pixels to warp)
     fill_mode: str = "background",
     log_depth_jump_thresh: float = 0.12,
     max_segment_span: int = 6,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Warp feat [C, H, W] horizontally by signed_shift_px [H, W] with z-buffered 1D segments.
-
-    Args:
-        feat: Source equirectangular tensor [C, H, W], float32 in [0, 1].
-        radial_distance: Metric radial distance [H, W], float32 (> 0 or +inf).
-        signed_shift_px: Signed horizontal destination shift in pixels [H, W].
-            Positive shifts pixels right (Left eye); negative shifts pixels left (Right eye).
-        fill_mode:
-            - "background": fill uncovered gaps from background-side neighbor (M0 fallback)
-            - "black": zero-out uncovered pixels
-            - "transparent": zero-out uncovered pixels (used with alpha channel for LDI Layer 0)
-    """
+    emit_endpoint_aa: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Sync-free strip-chunked 1D ODS warp returning (warped, disocc, z_buf, aa_rgb, aa_cov, z_aa)."""
     c, h, w = feat.shape
     device = feat.device
 
-    # 1D scanline warping is strictly row-independent: for >8K resolutions (12K, 15.5K),
-    # chunk vertically in 1024-row strips to keep peak VRAM < 2 GiB with bit-identical results.
     if h * w > 35_000_000 and h > 1024:
         strip_h = 1024
         warped_out = torch.empty((c, h, w), device=device, dtype=feat.dtype)
         disocc_out = torch.empty((h, w), device=device, dtype=torch.bool)
+        z_out = torch.empty((h, w), device=device, dtype=torch.float32)
+        aa_rgb_out = torch.empty((c, h, w), device=device, dtype=feat.dtype) if emit_endpoint_aa else None
+        aa_cov_out = torch.empty((h, w), device=device, dtype=torch.float32) if emit_endpoint_aa else None
+        z_aa_out = torch.empty((h, w), device=device, dtype=torch.float32) if emit_endpoint_aa else None
+
         for y0 in range(0, h, strip_h):
             y1 = min(h, y0 + strip_h)
-            w_s, d_s = _warp_single_eye_1d(
+            vm_s = src_valid_mask[y0:y1, :] if src_valid_mask is not None else None
+            w_s, d_s, z_s, ar_s, ac_s, za_s = _warp_single_eye_1d_detailed(
                 feat[:, y0:y1, :],
                 radial_distance[y0:y1, :],
                 signed_shift_px[y0:y1, :],
+                src_valid_mask=vm_s,
                 fill_mode=fill_mode,
                 log_depth_jump_thresh=log_depth_jump_thresh,
                 max_segment_span=max_segment_span,
+                emit_endpoint_aa=emit_endpoint_aa,
             )
             warped_out[:, y0:y1, :] = w_s
             disocc_out[y0:y1, :] = d_s
-        return warped_out, disocc_out
+            z_out[y0:y1, :] = z_s
+            if emit_endpoint_aa and aa_rgb_out is not None and aa_cov_out is not None and z_aa_out is not None:
+                assert ar_s is not None and ac_s is not None and za_s is not None
+                aa_rgb_out[:, y0:y1, :] = ar_s
+                aa_cov_out[y0:y1, :] = ac_s
+                z_aa_out[y0:y1, :] = za_s
+        return warped_out, disocc_out, z_out, aa_rgb_out, aa_cov_out, z_aa_out
 
     d = torch.where(
         torch.isinf(radial_distance),
@@ -149,20 +152,27 @@ def _warp_single_eye_1d(
     log_jump = torch.abs(torch.log(d1) - torch.log(d))
     seg_ok = (du > 1e-4) & (du <= float(max_segment_span)) & (log_jump <= log_depth_jump_thresh)
 
+    if src_valid_mask is not None:
+        v0 = src_valid_mask.to(device=device, dtype=torch.bool)
+        v1 = torch.roll(v0, shifts=-1, dims=1)
+        seg_ok = seg_ok & v0 & v1
+    else:
+        v0 = torch.ones((h, w), device=device, dtype=torch.bool)
+
     inf_val = 1e9
+    inf_t = torch.full((h, w), inf_val, device=device, dtype=torch.float32)
+    neg_t = torch.full((h, w), -1.0, device=device, dtype=torch.float32)
+
     z_buf = torch.full((h, w), inf_val, device=device, dtype=torch.float32)
-    src_x_buf = torch.zeros((h, w), device=device, dtype=torch.float32)
+    src_x_buf = torch.full((h, w), -1.0, device=device, dtype=torch.float32)
 
-    # --- Pass 1: Z-buffer minimum depth ---
-    # Point-splat ONLY isolated pixels (preserves 1-px thin foreground rods with zero rounding bias)
+    # --- Pass 1: Sync-free Z-buffer minimum depth ---
     prev_seg_ok = torch.roll(seg_ok, shifts=1, dims=1)
-    is_isolated = (~seg_ok) & (~prev_seg_ok)
+    is_isolated = v0 & (~seg_ok) & (~prev_seg_ok)
     j_pt = torch.remainder(torch.round(u0).to(torch.long), w)
-    if bool(is_isolated.any()):
-        d_iso = torch.where(is_isolated, d, torch.full_like(d, inf_val))
-        z_buf.scatter_reduce_(1, j_pt, d_iso, reduce="amin", include_self=True)
+    d_iso = torch.where(is_isolated, d, inf_t)
+    z_buf.scatter_reduce_(1, j_pt, d_iso, reduce="amin", include_self=True)
 
-    # Rasterize every integer destination pixel inside each continuous segment [u0, u1]
     j_start = torch.ceil(u0).to(torch.long)
     j_end = torch.floor(u1).to(torch.long)
     du_safe = torch.where(seg_ok, du, torch.ones_like(du))
@@ -170,39 +180,32 @@ def _warp_single_eye_1d(
     for k in range(max_segment_span + 1):
         jk = j_start + k
         in_seg = seg_ok & (jk <= j_end)
-        if not bool(in_seg.any()):
-            continue
         t = ((jk.to(torch.float32) - u0) / du_safe).clamp(0.0, 1.0)
         d_seg = d * (1.0 - t) + d1 * t
-        d_masked = torch.where(in_seg, d_seg, torch.full_like(d_seg, inf_val))
+        d_masked = torch.where(in_seg, d_seg, inf_t)
         j_mod = torch.remainder(jk, w)
         z_buf.scatter_reduce_(1, j_mod, d_masked, reduce="amin", include_self=True)
 
     valid = z_buf < (inf_val * 0.5)
 
-    # --- Pass 2: Write winning source x coordinates matching z_buf ---
-    row_idx = torch.arange(h, device=device, dtype=torch.long)[:, None].expand(h, w)
-    if bool(is_isolated.any()):
-        z_at_pt = torch.gather(z_buf, 1, j_pt)
-        pt_wins = is_isolated & (d <= z_at_pt * (1.0 + 1e-5) + 1e-6)
-        if bool(pt_wins.any()):
-            src_x_buf[row_idx[pt_wins], j_pt[pt_wins]] = col[pt_wins]
+    # --- Pass 2: Sync-free winning source x coordinates via scatter_reduce_("amax") ---
+    z_at_pt = torch.gather(z_buf, 1, j_pt)
+    pt_wins = is_isolated & (d <= z_at_pt * (1.0 + 1e-5) + 1e-6)
+    src_pt = torch.where(pt_wins, col, neg_t)
+    src_x_buf.scatter_reduce_(1, j_pt, src_pt, reduce="amax", include_self=True)
 
     for k in range(max_segment_span + 1):
         jk = j_start + k
         in_seg = seg_ok & (jk <= j_end)
-        if not bool(in_seg.any()):
-            continue
         t = ((jk.to(torch.float32) - u0) / du_safe).clamp(0.0, 1.0)
         d_seg = d * (1.0 - t) + d1 * t
         j_mod = torch.remainder(jk, w)
         z_at_j = torch.gather(z_buf, 1, j_mod)
         seg_wins = in_seg & (d_seg <= z_at_j * (1.0 + 1e-5) + 1e-6)
-        if bool(seg_wins.any()):
-            src_x_buf[row_idx[seg_wins], j_mod[seg_wins]] = torch.remainder(
-                col[seg_wins] + t[seg_wins], float(w)
-            )
+        src_seg = torch.where(seg_wins, torch.remainder(col + t, float(w)), neg_t)
+        src_x_buf.scatter_reduce_(1, j_mod, src_seg, reduce="amax", include_self=True)
 
+    src_x_buf = src_x_buf.clamp_min(0.0)
     disocclusion = ~valid
 
     if fill_mode == "background":
@@ -216,7 +219,66 @@ def _warp_single_eye_1d(
             f"Unsupported fill_mode={fill_mode!r}; expected 'background', 'black', or 'transparent'"
         )
 
-    return warped, disocclusion
+    # --- Optional Sub-Pixel Silhouette Endpoint Coverage Anti-Aliasing (exact box-filter coverage!) ---
+    aa_rgb: torch.Tensor | None = None
+    aa_cov: torch.Tensor | None = None
+    z_aa: torch.Tensor | None = None
+    if emit_endpoint_aa:
+        z_aa = torch.full((h, w), inf_val, device=device, dtype=torch.float32)
+        aa_cov = torch.zeros((h, w), device=device, dtype=torch.float32)
+        aa_src_x = torch.full((h, w), -1.0, device=device, dtype=torch.float32)
+
+        # Left silhouette endpoint (seg starts at u0, ~prev_seg_ok): overhangs floor(u0) by cov_l = ceil(u0) - u0
+        u0_fl = torch.floor(u0)
+        u0_ce = torch.ceil(u0)
+        cov_l = (u0_ce - u0).clamp(0.0, 1.0)
+        is_left_ep = v0 & seg_ok & (~prev_seg_ok) & (cov_l > 0.02) & (cov_l < 0.98)
+        j_l = torch.remainder(u0_fl.to(torch.long), w)
+
+        # Right silhouette endpoint (prev_seg ended at u0, ~seg_ok): overhangs ceil(u0) by cov_r = u0 - floor(u0)
+        cov_r = (u0 - u0_fl).clamp(0.0, 1.0)
+        is_right_ep = v0 & prev_seg_ok & (~seg_ok) & (cov_r > 0.02) & (cov_r < 0.98)
+        j_r = torch.remainder(u0_ce.to(torch.long), w)
+
+        # Min-depth z-buffer for endpoint AA splats (so closer silhouette edge wins!)
+        z_aa.scatter_reduce_(1, j_l, torch.where(is_left_ep, d, inf_t), reduce="amin", include_self=True)
+        z_aa.scatter_reduce_(1, j_r, torch.where(is_right_ep, d, inf_t), reduce="amin", include_self=True)
+
+        zl_win = is_left_ep & (d <= torch.gather(z_aa, 1, j_l) * (1.0 + 1e-5) + 1e-6)
+        zr_win = is_right_ep & (d <= torch.gather(z_aa, 1, j_r) * (1.0 + 1e-5) + 1e-6)
+
+        aa_cov.scatter_reduce_(1, j_l, torch.where(zl_win, cov_l, torch.zeros_like(cov_l)), reduce="amax", include_self=True)
+        aa_cov.scatter_reduce_(1, j_r, torch.where(zr_win, cov_r, torch.zeros_like(cov_r)), reduce="amax", include_self=True)
+        aa_src_x.scatter_reduce_(1, j_l, torch.where(zl_win, col, neg_t), reduce="amax", include_self=True)
+        aa_src_x.scatter_reduce_(1, j_r, torch.where(zr_win, col, neg_t), reduce="amax", include_self=True)
+
+        aa_has = aa_src_x >= 0.0
+        aa_rgb = _sample_row_linear_circular(feat, aa_src_x.clamp_min(0.0))
+        aa_cov = torch.where(aa_has, aa_cov.clamp(0.0, 1.0), torch.zeros_like(aa_cov))
+
+    return warped, disocclusion, z_buf, aa_rgb, aa_cov, z_aa
+
+
+def _warp_single_eye_1d(
+    feat: torch.Tensor,
+    radial_distance: torch.Tensor,
+    signed_shift_px: torch.Tensor,
+    *,
+    fill_mode: str = "background",
+    log_depth_jump_thresh: float = 0.12,
+    max_segment_span: int = 6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Backwards-compatible single-layer 1D ODS warp."""
+    warped, disocc, _, _, _, _ = _warp_single_eye_1d_detailed(
+        feat,
+        radial_distance,
+        signed_shift_px,
+        fill_mode=fill_mode,
+        log_depth_jump_thresh=log_depth_jump_thresh,
+        max_segment_span=max_segment_span,
+        emit_endpoint_aa=False,
+    )
+    return warped, disocc
 
 
 def render_ods_1d(
@@ -270,17 +332,17 @@ def render_ods_ldi(
     fg_delta_rad: torch.Tensor,
     bg_delta_rad: torch.Tensor,
     *,
-    log_depth_jump_thresh: float = 0.10,
+    log_depth_jump_thresh: float = 0.16,
     max_segment_span: int = 6,
 ) -> RenderResult:
     """Render Left and Right 360° ODS views from a shared source-space 2-layer LDI.
 
-    Guarantees:
-    - Zero cracks on continuous surfaces
-    - Zero stretched disocclusion smears (Layer 0 disocclusions transparently reveal Layer 1)
-    - Zero binocular rivalry behind thin occluders (both eyes sample the exact same Layer 1)
-    - Smooth soft boundary alpha compositing on 2-3 px hair/foliage fringes
-    - Fast (< 0.5 s at 8192x4096 on RTX 4090) for instant re-renders from cached LDI!
+    Uses 2-Pass Premultiplied Layer-0 compositing + Sub-Pixel Endpoint Coverage AA:
+    1. Shared Layer 1 background renders first.
+    2. Pass 1 warps opaque Layer-0 core (`alpha >= 0.90`) + sub-pixel endpoint AA over Layer 1,
+       preserving solid midground surfaces (e.g. purple poncho in `221`) underneath foreground rims.
+    3. Pass 2 warps premultiplied soft fringe (`0 < alpha < 0.95`) and composites strictly where
+       `z_fringe < 0.95 * z_pass1`, eliminating 3-layer X-ray halos completely!
     """
     _, h, w = ldi.fg_rgb.shape
     device = ldi.fg_rgb.device
@@ -290,8 +352,7 @@ def render_ods_ldi(
     bg_shift_px = bg_delta_rad.to(device=device, dtype=torch.float32) * px_per_rad
 
     # Safety invariant: deep interior of large foreground objects (fg_occluder & ~hole_mask)
-    # is always covered by opaque Layer 0; pin its Layer 1 shift to 0 and depth to +inf so it
-    # can NEVER drift sideways into a Layer 1 disocclusion band.
+    # is always covered by opaque Layer 0; pin its Layer 1 shift to 0 and depth to +inf.
     deep_fg_interior = ldi.fg_occluder_mask & (~ldi.hole_mask)
     bg_radial_safe = torch.where(
         deep_fg_interior,
@@ -300,35 +361,77 @@ def render_ods_ldi(
     )
     bg_shift_safe = torch.where(deep_fg_interior, torch.zeros_like(bg_shift_px), bg_shift_px)
 
-    # Layer 0 RGBA [4, H, W]
-    fg_rgba = torch.cat((ldi.fg_rgb, ldi.fg_alpha.unsqueeze(0)), dim=0)
+    opaque_mask = ldi.fg_alpha >= 0.90
+    fringe_mask = (ldi.fg_alpha > 1e-3) & (ldi.fg_alpha < 0.95)
+    has_fringe = bool(fringe_mask.any())
+    fringe_premul = (
+        torch.cat((ldi.fg_rgb * ldi.fg_alpha.unsqueeze(0), ldi.fg_alpha.unsqueeze(0)), dim=0)
+        if has_fringe
+        else None
+    )
 
     def _render_eye(sign: float) -> tuple[torch.Tensor, torch.Tensor]:
-        # 1. Render shared Layer 1 background (crack-free, background-filled fallback for rare double-occlusions)
-        bg_eye, _ = _warp_single_eye_1d(
+        # 1. Shared Layer 1 background
+        bg_eye, _, _, _, _, _ = _warp_single_eye_1d_detailed(
             ldi.bg_rgb,
             bg_radial_safe,
             sign * bg_shift_safe,
             fill_mode="background",
             log_depth_jump_thresh=log_depth_jump_thresh,
             max_segment_span=max_segment_span,
+            emit_endpoint_aa=False,
         )
 
-        # 2. Render Layer 0 foreground + soft alpha (transparent in disocclusion gaps)
-        fg_eye_rgba, fg_disocc = _warp_single_eye_1d(
-            fg_rgba,
+        # 2. Layer 0 Pass 1: Opaque core (alpha >= 0.90) + sub-pixel silhouette endpoint AA
+        fg_opaque_rgb, fg_opaque_disocc, z_pass1, aa_rgb, aa_cov, z_aa = _warp_single_eye_1d_detailed(
+            ldi.fg_rgb,
             ldi.fg_radial_m,
             sign * fg_shift_px,
+            src_valid_mask=opaque_mask,
             fill_mode="transparent",
             log_depth_jump_thresh=log_depth_jump_thresh,
             max_segment_span=max_segment_span,
+            emit_endpoint_aa=True,
         )
-        fg_rgb_eye = fg_eye_rgba[:3]
-        fg_a_eye = fg_eye_rgba[3:4].clamp(0.0, 1.0)
+        base_eye = torch.where(fg_opaque_disocc.unsqueeze(0), bg_eye, fg_opaque_rgb)
 
-        # 3. Clean Porter-Duff over composite: FG over shared inpainted BG
-        comp = fg_a_eye * fg_rgb_eye + (1.0 - fg_a_eye) * bg_eye
-        return comp.clamp(0.0, 1.0), fg_disocc
+        # 3. Layer 0 Pass 2: Premultiplied soft fringe (0 < alpha < 0.95) over solid Pass-1 base_eye!
+        fringe_in_front = torch.zeros((h, w), device=device, dtype=torch.bool)
+        if has_fringe and fringe_premul is not None:
+            fringe_rgba, fringe_disocc, z_fringe, _, _, _ = _warp_single_eye_1d_detailed(
+                fringe_premul,
+                ldi.fg_radial_m,
+                sign * fg_shift_px,
+                src_valid_mask=fringe_mask,
+                fill_mode="transparent",
+                log_depth_jump_thresh=log_depth_jump_thresh,
+                max_segment_span=max_segment_span,
+                emit_endpoint_aa=False,
+            )
+            fringe_in_front = (~fringe_disocc) & (z_fringe < 0.95 * z_pass1)
+
+        # Apply sub-pixel endpoint AA strictly on hard silhouette edges (not already covered by
+        # Pass-2 soft fringe, avoiding double alpha blending on ViTMatte hair edges!)
+        aa_applied = torch.zeros((h, w), device=device, dtype=torch.bool)
+        if aa_rgb is not None and aa_cov is not None and z_aa is not None:
+            aa_applied = (aa_cov > 1e-3) & (z_aa < 0.95 * z_pass1) & (~fringe_in_front)
+            eff_cov = torch.where(aa_applied, aa_cov, torch.zeros_like(aa_cov)).unsqueeze(0)
+            base_eye = eff_cov * aa_rgb + (1.0 - eff_cov) * base_eye
+
+        if has_fringe and fringe_premul is not None:
+            f_rgb = torch.where(fringe_in_front.unsqueeze(0), fringe_rgba[:3], torch.zeros_like(base_eye))
+            f_a = torch.where(
+                fringe_in_front.unsqueeze(0),
+                fringe_rgba[3:4].clamp(0.0, 1.0),
+                torch.zeros_like(fringe_rgba[3:4]),
+            )
+            comp = f_rgb + (1.0 - f_a) * base_eye
+        else:
+            comp = base_eye
+
+        # Pure Layer-1 disocclusion mask excludes pixels partially/fully covered by Layer-0 AA or fringe
+        disocc = fg_opaque_disocc & (~aa_applied) & (~fringe_in_front)
+        return comp.clamp(0.0, 1.0), disocc
 
     left_rgb, left_disocc = _render_eye(+1.0)
     right_rgb, right_disocc = _render_eye(-1.0)

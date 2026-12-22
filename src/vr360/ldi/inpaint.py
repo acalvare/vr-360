@@ -1,9 +1,20 @@
-"""Single-pass foreground-sanitized context + batched 1K LaMa + local grain matching (PLAN.md §3).
+"""Single-pass full-occluder depth-relative batched 1K LaMa + panorama grain matching (PLAN.md §3).
 
-Prevents LaMa from ever extending foreground objects (heads, shoulders, poles) into occluded
-background holes by replacing adjacent foreground context pixels with smooth background-side
-push-pull extrapolation before batched 1K LaMa inference, then matching local background sensor
-grain onto every inpainted region.
+Key invariants:
+1. Full-resolution per-tile depth-relative occluder masking (`c_occ_local`):
+   - Propagates each hole's background disparity outward so midground objects (e.g. a person
+     standing behind a closer person in `024`, or a purple poncho behind a foreground hat in
+     `221`) stay 100% unmasked as genuine background context instead of being erased!
+   - Eliminates the old 4x4 block overshoot into sharp background.
+2. Full-occluder LaMa mask (`mask = c_occ_local`):
+   - NEVER fills a person's face/body with flat grey push-pull mush and leaves it unmasked!
+   - Every unmasked (`mask == 0`) pixel seen by BigLaMa is 100% crisp, untouched source background,
+     so LaMa continues real tiles, wood planks, doorway edges, water, and foliage cleanly into the
+     occluded band behind every person's head!
+3. Centered `±180°` circular tile grid with exact partition-of-unity blending & zero full-frame
+   `*_xpad` memory clones.
+4. Panorama-space variance-corrected (`1.5523x`) local sensor grain matching applied ONCE after
+   tile blending so grain stays seamless across tile overlaps.
 """
 
 from __future__ import annotations
@@ -15,49 +26,55 @@ import torch
 import torch.nn.functional as F
 
 from vr360.config import LDIConfig
+from vr360.geometry.tiling import (
+    TileSpec,
+    add_circular_tile,
+    build_centered_circular_grid,
+    make_partition_tile_weight,
+    slice_circular_tile,
+)
 from vr360.ldi.builder import TwoLayerLDI
 from vr360.ldi.lama import BigLaMaInpainter
+
+# Exact variance correction for 0.65 * luma_noise + 0.35 * rgb_noise:
+# std = sqrt((0.65/3 + 0.35)^2 + 2*(0.65/3)^2) = sqrt(0.415) = 0.644205 -> 1 / std = 1.55230
+_CORR_GRAIN_SCALE = 1.0 / math.sqrt((0.65 / 3.0 + 0.35) ** 2 + 2.0 * (0.65 / 3.0) ** 2)
 
 
 def _push_pull_fill_background(
     rgb: torch.Tensor,  # [3, H, W]
     valid_bg_mask: torch.Tensor,  # [H, W] bool (True = genuine background pixel)
 ) -> torch.Tensor:
-    """Fast GPU multiscale push-pull extrapolation from ONLY genuine background pixels.
-
-    Replaces all foreground-occluder and hole pixels with a smooth, artifact-free continuation
-    of the surrounding true background so LaMa never sees foreground skin/clothes/poles as context.
-    """
-    if bool(valid_bg_mask.all()) or not bool(valid_bg_mask.any()):
+    """Fast sync-free GPU multiscale push-pull extrapolation from valid background pixels."""
+    if not bool(valid_bg_mask.any()) or bool(valid_bg_mask.all()):
         return rgb
 
     val = valid_bg_mask.to(torch.float32).unsqueeze(0).unsqueeze(0)  # [1, 1, H, W]
     img = rgb.unsqueeze(0) * val  # [1, 3, H, W]
 
-    # Push phase: build weighted Gaussian-like pyramid down until almost fully filled
+    # Fixed pyramid depth down to <= 8 px (zero per-level CUDA sync stalls!)
     pyr_img = [img]
     pyr_w = [val]
     curr_i, curr_w = img, val
-    while min(curr_i.shape[-2:]) > 8 and not bool((curr_w > 1e-4).all()):
+    while min(curr_i.shape[-2:]) > 8:
         curr_i = F.avg_pool2d(curr_i, kernel_size=2, stride=2, ceil_mode=True)
         curr_w = F.avg_pool2d(curr_w, kernel_size=2, stride=2, ceil_mode=True)
         pyr_img.append(curr_i)
         pyr_w.append(curr_w)
 
-    # Coarsest normalized estimate
     coarse_w = pyr_w[-1]
-    if bool((coarse_w > 1e-6).any()):
-        mean_col = pyr_img[-1].sum(dim=(-2, -1), keepdim=True) / coarse_w.sum(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
-    else:
-        mean_col = rgb.mean(dim=(-2, -1), keepdim=True).unsqueeze(0)
+    w_tot = coarse_w.sum(dim=(-2, -1), keepdim=True)
+    mean_col = torch.where(
+        w_tot > 1e-6,
+        pyr_img[-1].sum(dim=(-2, -1), keepdim=True) / w_tot.clamp_min(1e-6),
+        rgb.mean(dim=(-2, -1), keepdim=True).unsqueeze(0),
+    )
     filled = torch.where(coarse_w > 1e-6, pyr_img[-1] / coarse_w.clamp_min(1e-6), mean_col)
 
-    # Pull phase: upsample and composite exact finer valid pixels back in
     for lvl in range(len(pyr_img) - 2, -1, -1):
         target_hw = pyr_img[lvl].shape[-2:]
         up = F.interpolate(filled, size=target_hw, mode="bilinear", align_corners=False)
         w_l = pyr_w[lvl]
-        # Normalized valid color where weight > 0, blended smoothly with upsampled coarse background
         has_w = w_l > 1e-5
         valid_col = torch.where(has_w, pyr_img[lvl] / w_l.clamp_min(1e-5), up)
         alpha = w_l.clamp(0.0, 1.0)
@@ -66,28 +83,74 @@ def _push_pull_fill_background(
     return torch.where(valid_bg_mask.unsqueeze(0), rgb, filled.squeeze(0).clamp(0.0, 1.0))
 
 
-def _estimate_and_apply_local_grain(
-    inpainted_crop: torch.Tensor,  # [3, Ch, Cw]
+def _jump_flood_hole_bg_disp(
+    bg_disp_tile: torch.Tensor,  # [Ch, Cw]
+    hole_mask_tile: torch.Tensor,  # [Ch, Cw] bool
+) -> torch.Tensor:
+    """Zero-sync log2 GPU Jump Flooding of `bg_disp_tile[hole_mask_tile]` across a tile."""
+    h, w = bg_disp_tile.shape
+    device = bg_disp_tile.device
+    inf_coord = -100_000
+    inf_d2 = 1_000_000_000
+
+    yy = torch.arange(h, device=device, dtype=torch.int32)[:, None].expand(h, w)
+    xx = torch.arange(w, device=device, dtype=torch.int32)[None, :].expand(h, w)
+
+    best_y = torch.where(hole_mask_tile, yy, torch.full((h, w), inf_coord, device=device, dtype=torch.int32))
+    best_x = torch.where(hole_mask_tile, xx, torch.full((h, w), inf_coord, device=device, dtype=torch.int32))
+    best_d2 = torch.where(
+        hole_mask_tile,
+        torch.zeros((h, w), device=device, dtype=torch.int32),
+        torch.full((h, w), inf_d2, device=device, dtype=torch.int32),
+    )
+
+    max_dim = max(h, w)
+    step = 1
+    while step * 2 < max_dim:
+        step *= 2
+
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    while step >= 1:
+        py = F.pad(best_y[None, None].float(), (step, step, step, step), mode="constant", value=float(inf_coord))[0, 0].to(torch.int32)
+        px = F.pad(best_x[None, None].float(), (step, step, step, step), mode="constant", value=float(inf_coord))[0, 0].to(torch.int32)
+        for dy_s, dx_s in offsets:
+            y0 = step + dy_s * step
+            x0 = step + dx_s * step
+            cy = py[y0 : y0 + h, x0 : x0 + w]
+            cx = px[y0 : y0 + h, x0 : x0 + w]
+            has_seed = cy > -50_000
+            dy_c = yy - cy
+            dx_c = xx - cx
+            cand_d2 = torch.where(has_seed, dy_c * dy_c + dx_c * dx_c, torch.full_like(best_d2, inf_d2))
+            better = cand_d2 < best_d2
+            best_d2 = torch.where(better, cand_d2, best_d2)
+            best_y = torch.where(better, cy, best_y)
+            best_x = torch.where(better, cx, best_x)
+        step //= 2
+
+    gy = best_y.clamp(0, h - 1).to(torch.long)
+    gx = best_x.clamp(0, w - 1).to(torch.long)
+    flat = (gy * w + gx).reshape(-1)
+    return bg_disp_tile.reshape(-1)[flat].reshape(h, w)
+
+
+def _estimate_local_grain_sigmas(
     orig_crop: torch.Tensor,  # [3, Ch, Cw]
-    hole_mask: torch.Tensor,  # [Ch, Cw] bool
     valid_bg_mask: torch.Tensor,  # [Ch, Cw] bool
     *,
     strength: float = 0.85,
-    seed: int = 0,
-) -> torch.Tensor:
-    """Estimate local background noise sigma from nearby valid background and match onto LaMa fills."""
-    if strength <= 0.0 or not bool(hole_mask.any()) or int(valid_bg_mask.sum().item()) < 128:
-        return inpainted_crop
+) -> tuple[float, float, float]:
+    """Estimate per-channel local background sensor noise sigma via robust 3x3 residual MAD."""
+    if strength <= 0.0 or int(valid_bg_mask.sum().item()) < 128:
+        return (0.0, 0.0, 0.0)
 
-    # Compute high-frequency residual on valid background: r = I - blur3x3(I)
     blur = F.avg_pool2d(
         F.pad(orig_crop.unsqueeze(0), (1, 1, 1, 1), mode="reflect"),
         kernel_size=3,
         stride=1,
     ).squeeze(0)
-    resid = orig_crop - blur  # [3, Ch, Cw]
+    resid = orig_crop - blur
 
-    # Restrict to valid background pixels away from sharp edges (avoid mistaking edges for noise)
     eroded_bg = (
         F.max_pool2d(
             F.pad((~valid_bg_mask).float().unsqueeze(0).unsqueeze(0), (1, 1, 1, 1), mode="replicate"),
@@ -98,7 +161,6 @@ def _estimate_and_apply_local_grain(
     )
     sample_mask = eroded_bg if int(eroded_bg.sum().item()) >= 128 else valid_bg_mask
 
-    # Robust MAD noise estimator per channel: sigma = 1.4826 * MAD / sqrt(8/9)
     sigmas: list[float] = []
     scale_3x3 = math.sqrt(8.0 / 9.0)
     for c in range(3):
@@ -107,39 +169,27 @@ def _estimate_and_apply_local_grain(
             vals = vals[:: max(1, vals.numel() // 65536)]
         mad = float(torch.median(torch.abs(vals - torch.median(vals))).item())
         sigma_c = (1.4826 * mad / scale_3x3) * strength
-        # Cap gently so textured foliage isn't over-noised while high-ISO indoor/night grain matches
         sigmas.append(min(0.032, max(0.0, sigma_c)))
 
     if max(sigmas) < 0.0015:
-        return inpainted_crop
-
-    gen = torch.Generator(device=inpainted_crop.device)
-    gen.manual_seed(1337 + seed)
-    sigma_t = torch.tensor(sigmas, device=inpainted_crop.device, dtype=torch.float32)[:, None, None]
-    noise = torch.randn(inpainted_crop.shape, generator=gen, device=inpainted_crop.device, dtype=torch.float32) * sigma_t
-
-    # Also match subtle residual luminance correlation across RGB (real sensor grain is partially luma-correlated)
-    luma_noise = noise.mean(dim=0, keepdim=True)
-    corr_noise = 0.65 * luma_noise + 0.35 * noise
-    # Softly ramp noise into hole interior so border transition is invisible
-    out = torch.where(hole_mask.unsqueeze(0), (inpainted_crop + corr_noise).clamp(0.0, 1.0), inpainted_crop)
-    return out
+        return (0.0, 0.0, 0.0)
+    return (sigmas[0], sigmas[1], sigmas[2])
 
 
 def _make_tile_weight(ch: int, cw: int, overlap: int, device: torch.device) -> torch.Tensor:
-    """Create smooth 2D cosine feather weights for overlapping 1K crops."""
+    """Create smooth 2D cosine feather weights for overlapping crops (backwards-compat helper)."""
     wy = torch.ones(ch, device=device, dtype=torch.float32)
     wx = torch.ones(cw, device=device, dtype=torch.float32)
     ov_y = min(overlap, ch // 3)
     ov_x = min(overlap, cw // 3)
     if ov_y > 1:
-        ramp = 0.5 * (1.0 - torch.cos(math.pi * torch.linspace(0.0, 1.0, ov_y, device=device)))
-        wy[:ov_y] = ramp.clamp_min(1e-3)
-        wy[-ov_y:] = torch.flip(ramp, dims=[0]).clamp_min(1e-3)
+        t = (torch.arange(ov_y, device=device, dtype=torch.float32) + 0.5) / float(ov_y)
+        wy[:ov_y] = 0.5 * (1.0 - torch.cos(math.pi * t))
+        wy[-ov_y:] = 0.5 * (1.0 + torch.cos(math.pi * t))
     if ov_x > 1:
-        ramp = 0.5 * (1.0 - torch.cos(math.pi * torch.linspace(0.0, 1.0, ov_x, device=device)))
-        wx[:ov_x] = ramp.clamp_min(1e-3)
-        wx[-ov_x:] = torch.flip(ramp, dims=[0]).clamp_min(1e-3)
+        t = (torch.arange(ov_x, device=device, dtype=torch.float32) + 0.5) / float(ov_x)
+        wx[:ov_x] = 0.5 * (1.0 - torch.cos(math.pi * t))
+        wx[-ov_x:] = 0.5 * (1.0 + torch.cos(math.pi * t))
     return wy[:, None] * wx[None, :]
 
 
@@ -149,10 +199,11 @@ def inpaint_ldi_background(
     inpainter: BigLaMaInpainter,
     config: LDIConfig | None = None,
 ) -> tuple[TwoLayerLDI, dict[str, Any]]:
-    """Fill Layer 1 occluded background bands via foreground-sanitized batched 1K LaMa + grain matching.
+    """Fill Layer 1 occluded background bands via full-occluder depth-relative batched 1K LaMa + grain.
 
-    Tiles circularly in X across the +-180° wrap seam, skips tiles with zero holes, and leaves
-    all non-hole background pixels untouched.
+    Uses centered circular tiling across `±180°`, per-tile full-res depth-relative occluder
+    masking (preserving midground context and avoiding fake flat-grey push-pull inside LaMa's
+    unmasked region), and variance-corrected panorama-space grain matching.
     """
     cfg = config or LDIConfig()
     _, h, w = ldi.fg_rgb.shape
@@ -161,129 +212,114 @@ def inpaint_ldi_background(
     if not cfg.enabled or not bool(ldi.hole_mask.any()):
         return ldi, {"tiles_total": 0, "tiles_inpainted": 0, "hole_pct": 0.0}
 
+    fg_disp = torch.where(
+        torch.isinf(ldi.fg_radial_m), torch.zeros_like(ldi.fg_radial_m), 1.0 / ldi.fg_radial_m.clamp_min(0.15)
+    )
+    bg_disp = torch.where(
+        torch.isinf(ldi.bg_radial_m), torch.zeros_like(ldi.bg_radial_m), 1.0 / ldi.bg_radial_m.clamp_min(0.15)
+    )
+
     crop_sz = min(cfg.crop_size, h, w)
     overlap = min(cfg.crop_overlap, crop_sz // 4)
-    stride = max(64, crop_sz - overlap)
+    all_tiles = build_centered_circular_grid(h, w, crop_sz, overlap)
 
-    # Vertical tile starts (clamped cleanly to [0, h - crop_sz])
-    y_starts = list(range(0, max(1, h - crop_sz), stride))
-    if not y_starts or y_starts[-1] + crop_sz < h:
-        y_starts.append(max(0, h - crop_sz))
-    # Horizontal tile starts (circularly covering [0, w) INCLUDING wrap across x=0 <-> w-1!)
-    x_starts = list(range(0, w, stride))
-
-    # Pre-filter tiles that actually contain hole pixels
-    active_tiles: list[tuple[int, int]] = []
-    # Build circularly padded views in X by `crop_sz` so slicing across +-180° is O(1)
-    pad_x = crop_sz
-    rgb_xpad = torch.cat((ldi.fg_rgb, ldi.fg_rgb[:, :, :pad_x]), dim=2)
-    hole_xpad = torch.cat((ldi.hole_mask, ldi.hole_mask[:, :pad_x]), dim=1)
-    occ_xpad = torch.cat((ldi.fg_occluder_mask, ldi.fg_occluder_mask[:, :pad_x]), dim=1)
-
-    for y0 in y_starts:
-        y1 = y0 + crop_sz
-        for x0 in x_starts:
-            x1 = x0 + crop_sz
-            if bool(hole_xpad[y0:y1, x0:x1].any()):
-                active_tiles.append((y0, x0))
+    active_tiles: list[TileSpec] = []
+    for tile in all_tiles:
+        if bool(slice_circular_tile(ldi.hole_mask, tile).any()):
+            active_tiles.append(tile)
 
     if not active_tiles:
-        return ldi, {"tiles_total": len(y_starts) * len(x_starts), "tiles_inpainted": 0, "hole_pct": 0.0}
+        return ldi, {"tiles_total": len(all_tiles), "tiles_inpainted": 0, "hole_pct": 0.0}
 
     accum_rgb = torch.zeros((3, h, w), device=device, dtype=torch.float32)
+    accum_sigma = torch.zeros((3, h, w), device=device, dtype=torch.float32) if cfg.grain_match else None
     accum_w = torch.zeros((h, w), device=device, dtype=torch.float32)
-    tile_w = _make_tile_weight(crop_sz, crop_sz, overlap, device)
+    jump_thr = cfg.disp_jump_thresh
 
-    # Process active tiles in GPU batches
     bs = max(1, cfg.crop_batch_size)
     for b0 in range(0, len(active_tiles), bs):
-        batch_coords = active_tiles[b0 : b0 + bs]
-        sanitized_rgbs: list[torch.Tensor] = []
+        batch_tiles = active_tiles[b0 : b0 + bs]
+        input_rgbs: list[torch.Tensor] = []
         lama_masks: list[torch.Tensor] = []
-        orig_crops: list[torch.Tensor] = []
-        hole_crops: list[torch.Tensor] = []
-        valid_bg_crops: list[torch.Tensor] = []
+        tile_sigmas: list[tuple[float, float, float]] = []
 
-        for y0, x0 in batch_coords:
-            y1, x1 = y0 + crop_sz, x0 + crop_sz
-            c_rgb = rgb_xpad[:, y0:y1, x0:x1]
-            c_hole = hole_xpad[y0:y1, x0:x1]
-            c_occ = occ_xpad[y0:y1, x0:x1]
+        for tile in batch_tiles:
+            c_rgb = slice_circular_tile(ldi.fg_rgb, tile)
+            c_hole = slice_circular_tile(ldi.hole_mask, tile)
+            c_fg_disp = slice_circular_tile(fg_disp, tile)
+            c_bg_disp = slice_circular_tile(bg_disp, tile)
 
-            # Valid background pixels are strictly ~c_occ (with fg_dilate_px already enveloping
-            # hair/ear rims into c_occ, every pixel outside c_occ is sharp, genuine 8K background!).
-            # CRITICAL: NEVER overwrite unmasked pixels outside eff_mask with blurry push-pull,
-            # or LaMa will see a flat push-pull border and extend a solid gray/olive ribbon!
-            c_valid_bg = ~c_occ
+            # Full-res per-tile depth-relative occluder mask:
+            # Propagate each hole's background disparity via zero-sync Jump Flooding so a midground
+            # person (e.g. doorway man @ 0.30 in `024`, purple poncho @ 0.55 in `221`) sitting right
+            # behind a closer person's hole stays 100% UNMASKED as crisp genuine background context!
+            hole_bg_field = _jump_flood_hole_bg_disp(c_bg_disp, c_hole)
+            c_occ_local = c_hole | (c_fg_disp > hole_bg_field + 0.45 * jump_thr)
+            c_valid_bg = ~c_occ_local
 
-            # Sanitize ONLY foreground occluder pixels (c_occ) using smooth background push-pull
-            # so LaMa sees real sharp 8K background on the BG edge and clean extrapolated BG
-            # (zero faces/ears/shirts) on the FG interior edge.
-            sanitized = _push_pull_fill_background(c_rgb, c_valid_bg)
-
-            # Dilate LaMa inpaint mask by 2 px strictly INTO c_occ (foreground side) so every
-            # pixel outside eff_mask on the background side is 100% crisp original 8K RGB!
-            dil_hole = (
-                F.max_pool2d(
-                    F.pad(c_hole.float().unsqueeze(0).unsqueeze(0), (2, 2, 2, 2), mode="replicate"),
-                    kernel_size=5,
-                    stride=1,
-                ).squeeze(0).squeeze(0)
-                > 0.5
-            )
-            eff_mask = c_hole | (dil_hole & c_occ)
-
-            sanitized_rgbs.append(sanitized)
-            lama_masks.append(eff_mask.to(torch.float32).unsqueeze(0))
-            orig_crops.append(c_rgb)
-            hole_crops.append(c_hole)
-            valid_bg_crops.append(c_valid_bg)
-
-        rgb_b = torch.stack(sanitized_rgbs, dim=0)  # [B, 3, C, C]
-        mask_b = torch.stack(lama_masks, dim=0)  # [B, 1, C, C]
-        pred_b = inpainter.inpaint_batch(rgb_b, mask_b)  # [B, 3, C, C]
-
-        for bi, (y0, x0) in enumerate(batch_coords):
-            y1 = y0 + crop_sz
-            pred_c = pred_b[bi]
-            if cfg.grain_match:
-                pred_c = _estimate_and_apply_local_grain(
-                    pred_c,
-                    orig_crops[bi],
-                    hole_crops[bi],
-                    valid_bg_crops[bi],
-                    strength=cfg.grain_strength,
-                    seed=y0 * 10007 + x0,
-                )
-
-            # Accumulate with circular horizontal wrap back into [H, W]
-            if x0 + crop_sz <= w:
-                accum_rgb[:, y0:y1, x0 : x0 + crop_sz].add_(pred_c * tile_w.unsqueeze(0))
-                accum_w[y0:y1, x0 : x0 + crop_sz].add_(tile_w)
+            # CRITICAL: Pass the FULL local foreground occluder `c_occ_local` as LaMa's mask (mask=1),
+            # keeping `~c_occ_local` 100% crisp untouched 8K source background!
+            # This eliminates the flat-grey push-pull mush bug where leaving `c_occ & ~c_hole`
+            # unmasked forced BigLaMa to paint flat grey right behind people's heads!
+            valid_bg_count = int(c_valid_bg.sum().item())
+            if valid_bg_count >= 256:
+                eff_mask = c_occ_local
+                lama_rgb = c_rgb
             else:
-                first_w = w - x0
-                rem_w = crop_sz - first_w
-                accum_rgb[:, y0:y1, x0:w].add_(pred_c[:, :, :first_w] * tile_w[:, :first_w].unsqueeze(0))
-                accum_w[y0:y1, x0:w].add_(tile_w[:, :first_w])
-                accum_rgb[:, y0:y1, 0:rem_w].add_(pred_c[:, :, first_w:] * tile_w[:, first_w:].unsqueeze(0))
-                accum_w[y0:y1, 0:rem_w].add_(tile_w[:, first_w:])
+                # Extreme degenerate tile (>99.9% foreground): fallback cleanly to push-pull + hole mask
+                eff_mask = c_hole
+                lama_rgb = _push_pull_fill_background(c_rgb, c_valid_bg) if valid_bg_count > 0 else c_rgb
+
+            input_rgbs.append(lama_rgb)
+            lama_masks.append(eff_mask.to(torch.float32).unsqueeze(0))
+            if cfg.grain_match:
+                tile_sigmas.append(_estimate_local_grain_sigmas(c_rgb, c_valid_bg, strength=cfg.grain_strength))
+
+        rgb_b = torch.stack(input_rgbs, dim=0)
+        mask_b = torch.stack(lama_masks, dim=0)
+        pred_b = inpainter.inpaint_batch(rgb_b, mask_b)
+
+        for bi, tile in enumerate(batch_tiles):
+            pred_c = pred_b[bi]
+            tile_w = make_partition_tile_weight(tile, device)
+            add_circular_tile(accum_rgb, pred_c * tile_w.unsqueeze(0), tile)
+            add_circular_tile(accum_w, tile_w, tile)
+            if accum_sigma is not None:
+                sr, sg, sb = tile_sigmas[bi]
+                sig_t = torch.tensor([sr, sg, sb], device=device, dtype=torch.float32)[:, None, None]
+                add_circular_tile(accum_sigma, sig_t * tile_w.unsqueeze(0), tile)
 
     filled = accum_w > 1e-6
+    inv_w = 1.0 / accum_w.clamp_min(1e-6)
     blended_bg = torch.where(
         filled.unsqueeze(0),
-        accum_rgb / accum_w.clamp_min(1e-6).unsqueeze(0),
+        (accum_rgb * inv_w.unsqueeze(0)).clamp(0.0, 1.0),
         ldi.fg_rgb,
     )
-    # Feather the transition of blended_bg gently across the 2-px outer edge of hole_mask so
-    # Layer 1 background transitions seamlessly into crisp untouched 8K background!
+
+    # Panorama-space variance-corrected (1.5523x) sensor grain applied ONCE after tile blending
+    # so grain has exact local variance and zero tile-overlap attenuation or seams!
+    if accum_sigma is not None:
+        sigma_map = torch.where(filled.unsqueeze(0), accum_sigma * inv_w.unsqueeze(0), torch.zeros_like(accum_sigma))
+        if float(sigma_map.max().item()) >= 0.0015:
+            gen = torch.Generator(device=device)
+            gen.manual_seed(1337)
+            raw_noise = torch.randn((3, h, w), generator=gen, device=device, dtype=torch.float32)
+            luma_noise = raw_noise.mean(dim=0, keepdim=True)
+            corr_noise = (0.65 * luma_noise + 0.35 * raw_noise) * _CORR_GRAIN_SCALE * sigma_map
+            blended_bg = torch.where(ldi.hole_mask.unsqueeze(0), (blended_bg + corr_noise).clamp(0.0, 1.0), blended_bg)
+
+    # Smooth 1-px outer feather on hole_mask boundary into untouched source background
     hm_f = ldi.hole_mask.float()
     hm_pad = torch.cat((hm_f[:, -1:], hm_f, hm_f[:, :1]), dim=1)
     hm_pad = F.pad(hm_pad[None, None], (0, 0, 1, 1), mode="replicate")
     hm_soft = torch.maximum(hm_f, F.avg_pool2d(hm_pad, kernel_size=3, stride=1).squeeze(0).squeeze(0))
-    ldi.bg_rgb = (hm_soft.unsqueeze(0) * blended_bg.clamp(0.0, 1.0) + (1.0 - hm_soft.unsqueeze(0)) * ldi.fg_rgb).clamp(0.0, 1.0)
+    ldi.bg_rgb = (
+        hm_soft.unsqueeze(0) * blended_bg.clamp(0.0, 1.0) + (1.0 - hm_soft.unsqueeze(0)) * ldi.fg_rgb
+    ).clamp(0.0, 1.0)
 
     stats = {
-        "tiles_total": len(y_starts) * len(x_starts),
+        "tiles_total": len(all_tiles),
         "tiles_inpainted": len(active_tiles),
         "hole_pct": round(100.0 * float(ldi.hole_mask.float().mean().item()), 3),
         "max_band_px": ldi.max_band_px,
