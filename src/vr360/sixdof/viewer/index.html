@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>vr360 — 6DoF Quest 3 Gallery</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="stage">
+      <canvas id="gl-canvas" aria-label="Interactive 6DoF 360 degree photo viewer"></canvas>
+
+      <header class="topbar">
+        <div class="brand">
+          <span class="badge">6DoF</span>
+          <div class="title-wrap">
+            <h1 id="scene-title">Loading gallery…</h1>
+            <p id="scene-meta" class="muted"></p>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="btn-prev" type="button" class="btn" title="Previous photo ([)">Prev</button>
+          <button id="btn-next" type="button" class="btn" title="Next photo (])">Next</button>
+          <button id="btn-sway" type="button" class="btn" aria-pressed="false" title="Demo smooth 6DoF head sway on desktop">
+            Auto-Sway
+          </button>
+          <button id="btn-recenter" type="button" class="btn" title="Reset head position (R)">Recenter</button>
+          <button id="btn-vr" type="button" class="btn btn-primary" disabled>Enter VR</button>
+        </div>
+      </header>
+
+      <section class="controls-pill" aria-label="View mode">
+        <button type="button" class="chip is-active" data-mode="0">6DoF Combined</button>
+        <button type="button" class="chip" data-mode="1">Foreground</button>
+        <button type="button" class="chip" data-mode="2">Background</button>
+        <button type="button" class="chip" data-mode="3">Depth</button>
+      </section>
+
+      <div id="status-toast" class="toast" role="status" aria-live="polite"></div>
+
+      <footer class="bottom-bar">
+        <p class="hint">
+          <strong>Desktop:</strong> Drag to look · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>Q</kbd><kbd>E</kbd> to lean · <kbd>R</kbd> recenter ·
+          <strong>Quest 3 VR:</strong> Trigger / Pinch / Thumbstick for Next &amp; Prev · Grip / B to recenter
+        </p>
+        <nav id="thumb-strip" class="thumb-strip" aria-label="Photo gallery"></nav>
+      </footer>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

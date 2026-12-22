@@ -52,6 +52,23 @@ What this does automatically:
 .venv/bin/vr360 convert --input-dir input --output-dir output/leveled --roll-deg 1.5 --pitch-deg -0.8
 ```
 
+## 6DoF Mode (Lean & Tilt Inside Photos in Quest Browser)
+
+Instead of static 3DoF JPEGs for Skybox VR, you can export interactive 6DoF 3D scenes and view them straight from your PC in the **Meta Quest Browser** (nothing uploaded to the cloud):
+
+```bash
+# 1. Export 6DoF scenes (reuses cached depth from `convert` automatically)
+.venv/bin/vr360 export-6dof --input-dir /path/to/trip_photos --output-dir output/sixdof
+
+# 2. Start the local HTTPS gallery server
+.venv/bin/vr360 serve-6dof --scenes-dir output/sixdof
+```
+
+Open the printed `https://<your-pc-ip>:8443/` address in the **Meta Quest Browser**, accept your local certificate warning once (`Advanced → Proceed`), and tap **Enter VR**:
+- **Next / Previous photo:** Right / Left trigger, bare-hand pinch, or thumbstick flick.
+- **Recenter:** Grip (squeeze) or B/Y button.
+- **Desktop preview:** Open `https://localhost:8443/` on your PC — drag to look, `WASD`/`Q`/`E` to lean, or click **Auto-Sway**.
+
 ## Troubleshooting
 
 Check that your GPU and dependencies are working:

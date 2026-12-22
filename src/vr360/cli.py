@@ -1232,5 +1232,152 @@ def bakeoff(
     click.echo(f"Done! Quest 3 outputs ready in:\n  {out_da2}\n  {out_moge2}\n  {out_cmp}")
 
 
+@main.command("export-6dof")
+@click.option(
+    "--input-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=Path("input"),
+    show_default=True,
+)
+@click.option(
+    "--output-dir",
+    type=click.Path(path_type=Path),
+    default=Path("output/sixdof"),
+    show_default=True,
+)
+@click.option(
+    "--cache-dir",
+    type=click.Path(path_type=Path),
+    default=Path("cache"),
+    show_default=True,
+)
+@click.option("--width", type=int, default=8192, show_default=True, help="Max 2:1 texture width per layer.")
+@click.option("--height", type=int, default=None, help="Max 2:1 texture height (defaults to width // 2).")
+@click.option("--allow-upscale", is_flag=True, default=False, help="Upscale 18MP X2/X3/X5 exports up to --width.")
+@click.option("--head-box-m", type=float, default=0.25, show_default=True, help="6DoF head parallax margin (meters).")
+@click.option(
+    "--device",
+    type=click.Choice(["auto", "cuda", "cpu"]),
+    default="auto",
+    show_default=True,
+    help="Compute device (use 'cpu' to avoid touching GPU while another batch is running).",
+)
+@click.option(
+    "--inpaint-mode",
+    type=click.Choice(["auto", "lama", "fast"]),
+    default="auto",
+    show_default=True,
+    help="'lama' (best quality, GPU) or 'fast' (CPU-friendly multiscale fill).",
+)
+@click.option("--matte/--no-matte", default=None, help="Run ViTMatte hair matting (default: on for GPU, off for CPU).")
+@click.option("--recursive/--no-recursive", default=True, show_default=True)
+@click.option("--resume/--overwrite", default=True, show_default=True)
+@click.option("--force-depth", is_flag=True, default=False)
+@click.option("--roll-deg", type=float, default=None)
+@click.option("--pitch-deg", type=float, default=None)
+@click.option("--photo", type=str, default="", help="Optional substring filter to export specific photo(s).")
+@click.option("--limit", type=int, default=0)
+def export_6dof(
+    input_dir: Path,
+    output_dir: Path,
+    cache_dir: Path,
+    width: int,
+    height: int | None,
+    allow_upscale: bool,
+    head_box_m: float,
+    device: str,
+    inpaint_mode: str,
+    matte: bool | None,
+    recursive: bool,
+    resume: bool,
+    force_depth: bool,
+    roll_deg: float | None,
+    pitch_deg: float | None,
+    photo: str,
+    limit: int,
+) -> None:
+    """Export Insta360 360° JPGs into interactive 2-layer 6DoF WebXR scenes for Quest 3."""
+    from vr360.sixdof.config import SixDoFConfig
+    from vr360.sixdof.pipeline import export_sixdof_batch
+
+    eff_height = width // 2 if height is None else height
+    if width < 512 or width != 2 * eff_height:
+        raise click.ClickException(f"Target 2:1 texture size invalid: {width}x{eff_height}")
+
+    discovered, skipped_files = _discover_erp_jpgs(input_dir, recursive=recursive)
+    for sp, reason in skipped_files:
+        click.echo(f"  [skip] {sp.relative_to(input_dir)}: {reason}")
+
+    if photo:
+        discovered = [(p, sw, sh) for p, sw, sh in discovered if photo in str(p.relative_to(input_dir))]
+    if limit > 0:
+        discovered = discovered[:limit]
+    if not discovered:
+        raise click.ClickException(f"No matching 2:1 equirectangular JPGs found in {input_dir}")
+
+    cfg = SixDoFConfig(
+        tex_width=width,
+        tex_height=eff_height,
+        allow_upscale=allow_upscale,
+        head_box_m=head_box_m,
+    )
+    export_sixdof_batch(
+        discovered,
+        input_dir=input_dir,
+        output_dir=output_dir,
+        cache_dir=cache_dir,
+        config=cfg,
+        device_str=device,
+        inpaint_mode=inpaint_mode,
+        matte=matte,
+        resume=resume,
+        force_depth=force_depth,
+        roll_deg=roll_deg,
+        pitch_deg=pitch_deg,
+        resolve_dims_fn=lambda sw, sh: _resolve_work_dimensions(
+            sw, sh, max_width=width, max_height=eff_height, allow_upscale=allow_upscale
+        ),
+        echo=click.echo,
+    )
+
+
+@main.command("serve-6dof")
+@click.option(
+    "--scenes-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=Path("output/sixdof"),
+    show_default=True,
+)
+@click.option("--host", type=str, default="0.0.0.0", show_default=True)
+@click.option("--port", type=int, default=8443, show_default=True)
+@click.option(
+    "--https/--http",
+    "use_https",
+    default=True,
+    show_default=True,
+    help="Use local self-signed HTTPS (required by Quest Browser for WebXR over Wi-Fi).",
+)
+def serve_6dof(scenes_dir: Path, host: str, port: int, use_https: bool) -> None:
+    """Start the local Quest 3 WebXR 6DoF photo gallery server."""
+    from vr360.sixdof.server import create_sixdof_server
+
+    httpd, info = create_sixdof_server(scenes_dir, host=host, port=port, use_https=use_https)
+    click.echo("=== vr360 6DoF Quest 3 Gallery Server ===")
+    click.echo(f"Scenes folder:  {info['scenes_dir']}")
+    click.echo(f"Desktop URL:    {info['local_url']}")
+    click.echo(f"Quest 3 URL:    {info['quest_url']}")
+    if use_https:
+        click.echo(
+            "Note: First time opening in Quest Browser, tap 'Advanced -> Proceed' to accept your local certificate."
+        )
+    click.echo("Press Ctrl+C to stop.")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        click.echo("\nStopping 6DoF gallery server.")
+    finally:
+        httpd.server_close()
+
+
 if __name__ == "__main__":
     main()
