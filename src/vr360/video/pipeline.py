@@ -317,10 +317,14 @@ def convert_single_video(
                     torch.cuda.synchronize()
                 t_depth_total += time.perf_counter() - t_d0
                 del batch_gpu
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
                 is_first_window = False
 
                 _emit_depths_and_render(depths_out, writer)
                 del depths_out
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
 
                 now = time.perf_counter()
                 if now - last_log_t >= 5.0:

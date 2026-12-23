@@ -11,7 +11,7 @@ import torch
 
 from vr360.geometry.spherical import radial_r_to_planar_z
 from vr360.video.config import VideoConfig
-from vr360.video.depth import SphericalVideoDepthEstimator
+from vr360.video.depth import SphericalVideoDepthEstimator, cubemap_camera_specs
 from vr360.video.io import (
     discover_erp_videos,
     find_ffmpeg,
@@ -21,6 +21,7 @@ from vr360.video.io import (
     yuv420p10le_to_rgb_f32_gpu,
 )
 from vr360.video.pipeline import convert_single_video
+from vr360.video.render import VideoStereoRenderer, _fill_bg_mirror_1d_hr
 
 
 def test_bt709_10bit_yuv_p010_roundtrip_accuracy() -> None:
@@ -219,3 +220,57 @@ def test_discover_and_nvenc_convert_10bit_av1_and_hevc(tmp_path: Path) -> None:
         assert out_info.pix_fmt == "yuv420p10le"
         assert out_info.has_audio is True
         assert abs(out_info.fps - 50.0) < 0.05
+
+
+def test_video_mirror_fill_zero_fg_bleed_and_8_view_cubemap() -> None:
+    """Verify 8-view 92° cubemap geometry and zero FG/neighbor color bleed in mirror background fill."""
+    specs = cubemap_camera_specs(VideoConfig())
+    assert len(specs) == 8
+    eq_specs = [s for s in specs if s[1] == 0.0]
+    assert len(eq_specs) == 6
+    assert all(abs(s[2] - 92.0) < 1e-6 for s in eq_specs)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    h, w = 256, 512
+
+    # Textured green background (6.0 m) + bright-red FG person (1.2 m) + bright-blue neighbor (2.0 m)
+    # separated by only a 24-px rock gap so naive mirroring would jump straight into the blue neighbor!
+    xx = torch.linspace(0.0, 1.0, w, device=device)[None, :].expand(h, w)
+    rgb = torch.zeros((3, h, w), device=device, dtype=torch.float32)
+    rgb[1] = 0.65 + 0.25 * torch.sin(xx * 60.0)  # textured green rock
+    radial = torch.full((h, w), 6.0, device=device, dtype=torch.float32)
+
+    # Red foreground subject [200..260], Blue neighboring person [284..340] (24-px gap [260..284])
+    rgb[0, 80:180, 200:260] = 1.0
+    rgb[1, 80:180, 200:260] = 0.0
+    radial[80:180, 200:260] = 1.2
+
+    rgb[2, 80:180, 284:340] = 1.0
+    rgb[1, 80:180, 284:340] = 0.0
+    radial[80:180, 284:340] = 2.0
+
+    # Unit-test `_fill_bg_mirror_1d_hr` directly behind the red subject
+    disp = 1.0 / radial
+    bg_disp = torch.full((h, w), 1.0 / 6.0, device=device, dtype=torch.float32)
+    hole = torch.zeros((h, w), device=device, dtype=torch.bool)
+    hole[90:170, 200:260] = True
+    dist_l = torch.full((h, w), 10000, device=device, dtype=torch.int32)
+    dist_r = torch.full((h, w), 10000, device=device, dtype=torch.int32)
+    cols = torch.arange(w, device=device, dtype=torch.int32)[None, :]
+    dist_l[90:170, 200:260] = cols[:, 200:260] - 199
+    dist_r[90:170, 200:260] = 260 - cols[:, 200:260]
+
+    filled = _fill_bg_mirror_1d_hr(rgb, hole, disp, bg_disp, dist_l, dist_r, jump_thr=0.05)
+    hole_rgb = filled[:, 90:170, 200:260]
+    assert float(hole_rgb[0].max().item()) < 0.02, "Red foreground leaked into Layer-1 mirror fill!"
+    assert float(hole_rgb[2].max().item()) < 0.02, "Blue neighbor leaked across narrow 24-px gap!"
+    assert float(hole_rgb[1].mean().item()) > 0.55, "Background green texture was not preserved!"
+
+    # Also smoke-test full `VideoStereoRenderer` end-to-end on this scene (zero NaNs, crisp stereo shift)
+    vcfg = VideoConfig(work_width=w, work_height=h, ldi_scale=0.5)
+    renderer = VideoStereoRenderer(w, h, fps=50.0, video_cfg=vcfg, device=device)
+    radial_lr = torch.nn.functional.interpolate(radial[None, None], size=(128, 256), mode="nearest")[0, 0]
+    left, right = renderer.render_frame(rgb, radial_lr)
+    assert left.shape == (3, h, w) and right.shape == (3, h, w)
+    assert torch.isfinite(left).all() and torch.isfinite(right).all()
+    assert float((left - right).abs().mean().item()) > 0.005

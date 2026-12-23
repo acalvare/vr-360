@@ -101,17 +101,17 @@ def _precompute_erp_to_face_grid(
 
 
 def cubemap_camera_specs(cfg: VideoConfig) -> list[tuple[float, float, float, int]]:
-    """Return 6 (yaw_deg, pitch_deg, fov_deg, face_res) cubemap specs covering the full 360° sphere."""
+    """Return N_eq equatorial (92° FOV) + 2 pole (yaw, pitch, fov, face_res) spherical camera specs."""
     eq_res = max(140, (cfg.eq_face_size // 14) * 14)
     pl_res = max(140, (cfg.pole_face_size // 14) * 14)
-    return [
-        (0.0, 0.0, cfg.eq_fov_deg, eq_res),
-        (90.0, 0.0, cfg.eq_fov_deg, eq_res),
-        (180.0, 0.0, cfg.eq_fov_deg, eq_res),
-        (-90.0, 0.0, cfg.eq_fov_deg, eq_res),
-        (0.0, 90.0, cfg.pole_fov_deg, pl_res),
-        (0.0, -90.0, cfg.pole_fov_deg, pl_res),
-    ]
+    n_eq = max(4, int(cfg.eq_views))
+    specs: list[tuple[float, float, float, int]] = []
+    for k in range(n_eq):
+        yaw = -180.0 + k * (360.0 / float(n_eq))
+        specs.append((yaw, 0.0, cfg.eq_fov_deg, eq_res))
+    specs.append((0.0, 90.0, cfg.pole_fov_deg, pl_res))
+    specs.append((0.0, -90.0, cfg.pole_fov_deg, pl_res))
+    return specs
 
 
 class SphericalVideoDepthEstimator:
@@ -276,18 +276,20 @@ class SphericalVideoDepthEstimator:
                     delta = _weighted_median_1d(diff, w_ov)
                     cur_offsets[f_idx] = float(max(-0.35, min(0.35, delta)))
             # Keep equatorial mean strictly zero so metric meters never drift!
-            eq_mean = cur_offsets[:4].mean()
+            n_eq = len(face_radials) - 2
+            eq_mean = cur_offsets[:n_eq].mean()
             cur_offsets = cur_offsets - eq_mean
 
         # Smooth cross-face offsets temporally across chunks (EMA alpha=0.25) so zero face-scale jitter
+        n_eq = len(face_radials) - 2
         if self._ema_face_log_offsets is None:
             offsets = cur_offsets
         else:
             offsets = 0.75 * self._ema_face_log_offsets + 0.25 * cur_offsets
-            offsets = offsets - offsets[:4].mean()
+            offsets = offsets - offsets[:n_eq].mean()
         self._ema_face_log_offsets = offsets
 
-        # Weighted raised-cosine spherical merge across all 6 faces
+        # Weighted raised-cosine spherical merge across all faces
         acc_log = torch.zeros((t_len, hd, wd), device=device, dtype=torch.float32)
         acc_w = torch.zeros((hd, wd), device=device, dtype=torch.float32)
         for f_idx, log_proj in enumerate(erp_logs):
@@ -297,6 +299,15 @@ class SphericalVideoDepthEstimator:
 
         merged_log = acc_log / acc_w.clamp_min(1e-6)[None]
         merged_r = torch.exp(merged_log)
+        # If the upper horizon ring (30°..50°) is predominantly far sky, clamp zenith (>50°) to +inf too
+        # (prevents pure-cloud Zenith pole face from creating a false 8m ceiling!)
+        upper_band = merged_r[:, int(hd * 0.22) : int(hd * 0.34), :]
+        if float((upper_band >= self.cfg.sky_far_m * 0.65).float().mean().item()) > 0.60:
+            zenith_rows = int(hd * 0.22)
+            merged_r[:, :zenith_rows, :] = torch.maximum(
+                merged_r[:, :zenith_rows, :],
+                torch.full_like(merged_r[:, :zenith_rows, :], self.cfg.sky_far_m),
+            )
         # Clamp sky/very-far distances smoothly to +inf so stereo disparity is strictly 0 on sky
         merged_r = torch.where(merged_r >= self.cfg.sky_far_m, torch.full_like(merged_r, float("inf")), merged_r)
         return self.apply_calibration(merged_r)

@@ -35,12 +35,14 @@ class VideoConfig:
     cq: int | None = None  # None -> auto (22 for av1, 20 for hevc)
     bitrate_mbps: int | None = None  # None -> auto (75 for av1, 100 for hevc at 5760^2)
 
-    # Metric Video Depth Anything 6-face overlapping cubemap depth settings
-    encoder: str = "vitl"  # "vitl" (sharpest, ~6.5 360-fps) or "vits" (turbo, ~38 360-fps)
+    # Metric Video Depth Anything 8-view (6 equatorial @ 92° FOV + 2 poles) spherical depth settings
+    # 92° FOV gives 52% higher angular detail on people's faces/bodies and halves VDA noise amplification!
+    encoder: str = "vitl"  # "vitl" (sharpest) or "vits" (turbo, ~5x faster)
+    eq_views: int = 6  # 6 equatorial faces (every 60°) for crisp human depth & low distortion
     eq_face_size: int = 518
     pole_face_size: int = 280
-    eq_fov_deg: float = 115.0
-    pole_fov_deg: float = 100.0
+    eq_fov_deg: float = 92.0
+    pole_fov_deg: float = 105.0
     depth_width: int = 1440
     depth_height: int = 720
     depth_stride: int = 1  # 1 = every frame, 2 = 2x speed via midpoint temporal interpolation
@@ -48,15 +50,15 @@ class VideoConfig:
     overlap: int = 10  # Temporal window overlap
     interp_len: int = 8  # Cosine blend length across consecutive temporal windows
 
-    # Sparse MoGe-2 keyframe metric calibration (fixes VDA's 58°-lens focal-length scale bias!)
+    # Sparse MoGe-2 keyframe metric calibration (anchors exact photo-grade metric scale)
     moge_calibrate: bool = True
-    moge_keyframes: int = 3  # Evenly spaced keyframes across the clip (~3s total)
+    moge_keyframes: int = 3  # Evenly spaced keyframes across the clip (~14s total)
 
     # Fast GPU video stereo & disocclusion fill
     snap_edges: bool = True
-    temporal_disp_ema: float = 0.45  # Color-gated temporal disparity smoothing (kills edge flicker!)
+    temporal_disp_ema: float = 0.70  # Gentle color-gated temporal lock (zero motion trails)
     ldi_fill: bool = True
-    ldi_scale: float = 0.25  # 1/4-res (1440x720) LDI band (~10x faster; visible FG/BG stays full 5760x2880!)
+    ldi_scale: float = 0.5  # Half-res LDI geometry + FULL-RES background mirror-texture fill!
     comfort_ema_seconds: float = 4.0  # Slow comfort-ceiling smoothing (zero depth pumping)
     sky_far_m: float = 45.0  # Clamp far/sky distances smoothly toward infinity
 
