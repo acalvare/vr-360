@@ -1286,6 +1286,13 @@ def bakeoff(
     help="Soft-knee linear threshold in deg/eye (hard Quest 3 cap remains 1.90 deg).",
 )
 @click.option(
+    "--render-mode",
+    type=click.Choice(["smooth", "ldi"]),
+    default="smooth",
+    show_default=True,
+    help="smooth = shimmer-free continuous FG-preserving mesh warp (default); ldi = 2-layer LDI + temporal plate.",
+)
+@click.option(
     "--segment-seconds",
     type=float,
     default=60.0,
@@ -1315,6 +1322,7 @@ def convert_video(
     start_s: float | None,
     duration_s: float | None,
     knee_deg: float,
+    render_mode: str,
     segment_seconds: float,
     telemetry: bool,
     recursive: bool,
@@ -1354,6 +1362,7 @@ def convert_video(
         encoder=encoder,
         depth_stride=depth_stride,
         comfort_knee_deg=knee_deg,
+        render_mode=render_mode,
         segment_seconds=segment_seconds,
         write_telemetry=telemetry,
         start_s=start_s,
@@ -1475,7 +1484,8 @@ def audit_video_cmd(
         )
         click.echo(
             f"  [{c['name']}] flow({c['flow_method']}) excess={c['excess_flow_flicker_mean']:.5f} "
-            f"p99={c['excess_flow_flicker_p99']:.5f} | shift_p10/50/90={c['lr_shift_px_p10_p50_p90']} | "
+            f"p99={c['excess_flow_flicker_p99']:.5f} | sil_rim={c['sil_rim_shimmer_ratio']:.2f}x | "
+            f"shift_p10/50/90={c['lr_shift_px_p10_p50_p90']} | "
             f"v_disp={c['vertical_disparity_px']:.1f}px | aniso={c['fill_anisotropy']['anisotropy_ratio']:.2f}{p_str}"
         )
     if report["telemetry"]:

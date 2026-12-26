@@ -76,6 +76,7 @@ def _bimodal_snap_anchored(
     color_sigma: float,
     strip_h: int = 512,
     prev_fg_bias: torch.Tensor | None = None,
+    soft_ambiguous: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run one strictly anchored bimodal color-affinity snapping pass inside `eligible_mask`.
 
@@ -216,8 +217,16 @@ def _bimodal_snap_anchored(
             fg_prior = fg_prior * bias_s.clamp_min(1.0)
             bg_prior = bg_prior * (1.0 / bias_s.clamp_max(1.0).clamp_min(1e-3))
 
-        choose_fg = (aff_fg * fg_prior) >= (aff_bg * bg_prior)
-        snapped_s = torch.where(choose_fg, fg_val, bg_val)
+        if soft_ambiguous:
+            # Video mode: snap crisply on clear color contrast, smoothly preserve temporally-steady
+            # input disparity on ambiguous dark-on-dark edges instead of coin-flipping every frame!
+            margin = (aff_fg * fg_prior) - (aff_bg * bg_prior)
+            conf = ((margin.abs() - 0.06) / 0.20).clamp(0.0, 1.0)
+            hard_s = torch.where(margin >= 0.0, fg_val, bg_val)
+            snapped_s = conf * hard_s + (1.0 - conf) * disp[y0:y1]
+        else:
+            choose_fg = (aff_fg * fg_prior) >= (aff_bg * bg_prior)
+            snapped_s = torch.where(choose_fg, fg_val, bg_val)
         out_disp[y0:y1] = torch.where(band_s, snapped_s, disp[y0:y1])
 
     # 3x3 circular median strictly inside `band` removes isolated 1-px noise specks

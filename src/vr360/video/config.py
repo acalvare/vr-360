@@ -60,9 +60,15 @@ class VideoConfig:
     # Video comfort & stereo rendering
     comfort_auto_phi_limit_deg: float = 40.0  # Exclude floor (-50°..-58°) from auto ceiling (P1-4)
     comfort_knee_deg: float = 1.35  # Linear down to ~1.35 m; still capped strictly at 1.90° Quest 3 ceiling
+    render_mode: str = "smooth"  # "smooth" (shimmer-free continuous FG-preserving mesh warp) or "ldi" (2-layer LDI)
+    smooth_fg_dilate_weight: float = 0.65  # Soft 1-px FG dilation before blur (keeps ears/poles crisp on FG)
+    smooth_blur_radius: int = 3  # Gaussian blur radius at 1440x720 depth grid
+    smooth_blur_sigma: float = 1.6  # Gaussian blur sigma at 1440x720 depth grid
     snap_edges: bool = True
-    temporal_disp_ema: float = 0.70  # Gentle color-gated temporal disparity EMA
-    snap_temporal_hysteresis: float = 1.25  # Prior bonus for previous-frame FG/BG label on static pixels (P1-6)
+    temporal_disp_ema: float = 0.28  # Strong motion-gated temporal disparity lock on static/slow regions
+    temporal_disp_hr_ema: float = 0.24  # Full-res motion-gated temporal lock (ldi mode)
+    temporal_bg_plate_ema: float = 0.10  # Temporal Layer-1 background plate update rate (ldi mode)
+    snap_temporal_hysteresis: float = 1.35  # Prior bonus for previous-frame FG/BG label (ldi mode)
     ldi_fill: bool = True
     ldi_scale: float = 0.5  # Half-res LDI geometry + full-res depth-guarded mirror texture fill
     comfort_ema_seconds: float = 4.0  # Slow comfort-ceiling smoothing (zero depth pumping)

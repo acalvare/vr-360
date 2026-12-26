@@ -49,6 +49,7 @@ class AuditThresholds:
     min_person_shift_px: float = 4.0  # Foreground detected people must show real stereo shift
     max_excess_flow_flicker: float = 0.014  # Mean excess flow-compensated edge flicker (0..1 scale)
     max_p99_excess_flow_flicker: float = 0.095  # Worst 1% localized silhouette boiling
+    max_sil_rim_shimmer_ratio: float = 1.18  # Tight silhouette-rim temporal diff ratio vs raw 2D source (catches edge boil!)
     min_fill_anisotropy: float = 0.35  # Horizontal/vertical gradient ratio (catches barcode streaks)
     max_peak_vram_gb: float = 21.5
     max_chunk_outlier_ratio: float = 2.5  # max_chunk_s / median_chunk_s (spill detector)
@@ -506,6 +507,26 @@ def audit_encoded_video(
         dx_np = dx_map.cpu().numpy()
         p10_dx, p50_dx, p90_dx = [float(v) for v in np.percentile(dx_np, [10, 50, 90])]
 
+        # Tight silhouette-rim shimmer check (NEVER diluted by 90% static rock; catches boiling hair/shoulders!)
+        # Build tight +-8 px silhouette rim mask from stereo disparity cliffs (|d(dx)/dx| >= 4 px)
+        dx_grad = np.abs(np.diff(dx_np, axis=1, append=dx_np[:, -1:]))
+        cliff_px = dx_grad >= 4.0
+        # Fast pure-numpy 17x17 dilation via separable max-pooling on torch
+        cliff_t = torch.from_numpy(cliff_px.astype(np.float32))[None, None].to(dev)
+        sil_rim = (F.max_pool2d(cliff_t, kernel_size=17, stride=1, padding=8)[0, 0] > 0.5).cpu().numpy()
+
+        src_raw_td = np.abs(np.diff(c_src, axis=0)).mean(axis=(0, 3))
+        l_raw_td = np.abs(np.diff(c_l, axis=0)).mean(axis=(0, 3))
+        r_raw_td = np.abs(np.diff(c_r, axis=0)).mean(axis=(0, 3))
+        if int(sil_rim.sum()) >= 128:
+            src_rim_mean = float(src_raw_td[sil_rim].mean())
+            l_rim_mean = float(l_raw_td[sil_rim].mean())
+            r_rim_mean = float(r_raw_td[sil_rim].mean())
+            sil_rim_ratio = max(l_rim_mean, r_rim_mean) / max(src_rim_mean, 0.008)
+        else:
+            src_rim_mean = float(src_raw_td.mean())
+            sil_rim_ratio = 1.0
+
         # Fill anisotropy check (catches barcode streaks)
         aniso = _measure_disocc_anisotropy(c_l[0], c_r[0])
 
@@ -544,6 +565,13 @@ def audit_encoded_video(
             _flag("FAIL", "FLOW_FLICKER_HIGH", f"{tname} excess flow flicker {mean_excess:.4f} > {thr.max_excess_flow_flicker}")
         elif p99_excess > thr.max_p99_excess_flow_flicker:
             _flag("WARN", "FLOW_FLICKER_HOTSPOT", f"{tname} p99 excess flicker {p99_excess:.4f} > {thr.max_p99_excess_flow_flicker}")
+        # Trigger tight silhouette-rim shimmer FAIL on low/moderate motion scenes where edge boiling stands out!
+        if src_rim_mean < 0.040 and sil_rim_ratio > thr.max_sil_rim_shimmer_ratio:
+            _flag(
+                "FAIL",
+                "SILHOUETTE_SHIMMER",
+                f"{tname} tight silhouette-rim shimmer {sil_rim_ratio:.2f}x > {thr.max_sil_rim_shimmer_ratio:.2f}x raw source",
+            )
         if aniso["anisotropy_ratio"] < thr.min_fill_anisotropy:
             _flag("WARN", "FILL_STREAK_ANISOTROPY", f"{tname} low horizontal/vertical gradient ratio {aniso['anisotropy_ratio']:.2f}")
 
@@ -559,6 +587,7 @@ def audit_encoded_video(
                 "out_flow_res_mean": round(float(out_res.mean()), 5),
                 "excess_flow_flicker_mean": round(mean_excess, 5),
                 "excess_flow_flicker_p99": round(p99_excess, 5),
+                "sil_rim_shimmer_ratio": round(sil_rim_ratio, 3),
                 "lr_shift_px_p10_p50_p90": [round(p10_dx, 2), round(p50_dx, 2), round(p90_dx, 2)],
                 "vertical_disparity_px": round(v_disp_px, 2),
                 "fill_anisotropy": aniso,

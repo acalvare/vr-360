@@ -280,14 +280,15 @@ def test_video_mirror_fill_zero_fg_bleed_and_8_view_cubemap() -> None:
     assert float(filled_m[0, 90:170, 200:260].max().item()) < 0.02, "Remote non-hole magenta leaked via 3x3 smoothing!"
     assert float(filled_m[2, 90:170, 200:260].max().item()) < 0.02, "Remote non-hole blue leaked via 3x3 smoothing!"
 
-    # Also smoke-test full `VideoStereoRenderer` end-to-end on this scene (zero NaNs, crisp stereo shift)
-    vcfg = VideoConfig(work_width=w, work_height=h, ldi_scale=0.5)
-    renderer = VideoStereoRenderer(w, h, fps=50.0, video_cfg=vcfg, device=device)
-    radial_lr = torch.nn.functional.interpolate(radial[None, None], size=(128, 256), mode="nearest")[0, 0]
-    left, right = renderer.render_frame(rgb, radial_lr)
-    assert left.shape == (3, h, w) and right.shape == (3, h, w)
-    assert torch.isfinite(left).all() and torch.isfinite(right).all()
-    assert float((left - right).abs().mean().item()) > 0.005
+    # Also smoke-test full `VideoStereoRenderer` in both `ldi` and default `smooth` modes
+    for mode in ("ldi", "smooth"):
+        vcfg = VideoConfig(work_width=w, work_height=h, ldi_scale=0.5, render_mode=mode)
+        renderer = VideoStereoRenderer(w, h, fps=50.0, video_cfg=vcfg, device=device)
+        radial_lr = torch.nn.functional.interpolate(radial[None, None], size=(128, 256), mode="nearest")[0, 0]
+        left, right = renderer.render_frame(rgb, radial_lr)
+        assert left.shape == (3, h, w) and right.shape == (3, h, w)
+        assert torch.isfinite(left).all() and torch.isfinite(right).all()
+        assert float((left - right).abs().mean().item()) > 0.005
 
 
 def test_p0_1_calibrate_before_far_clamp_and_p1_4_horizon_comfort_ceiling() -> None:

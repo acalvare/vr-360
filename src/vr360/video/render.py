@@ -28,8 +28,24 @@ from vr360.depth.snapping import (
 from vr360.geometry.spherical import erp_angles
 from vr360.ldi.builder import TwoLayerLDI, _propagate_horizontal_waves_strip
 from vr360.stereo.comfort import comfort_angular_shift, compute_auto_comfort_shift
-from vr360.stereo.renderer import render_ods_ldi
+from vr360.stereo.renderer import render_ods_1d, render_ods_ldi
 from vr360.video.config import VideoConfig
+
+
+def _circular_gaussian_blur(x: torch.Tensor, radius: int, sigma: float) -> torch.Tensor:
+    """Separable circular-horizontal / replicate-vertical Gaussian blur on `[H, W]`."""
+    if radius <= 0 or sigma <= 0.0:
+        return x
+    k = 2 * radius + 1
+    coords = torch.arange(-radius, radius + 1, device=x.device, dtype=torch.float32)
+    w1d = torch.exp(-0.5 * (coords / sigma) ** 2)
+    w1d = w1d / w1d.sum()
+    t = x[None, None]
+    t_h = torch.cat((t[..., -radius:], t, t[..., :radius]), dim=-1)
+    t_h = F.conv2d(t_h, w1d.view(1, 1, 1, k))
+    t_v = F.pad(t_h, (0, 0, radius, radius), mode="replicate")
+    t_v = F.conv2d(t_v, w1d.view(1, 1, k, 1))
+    return t_v[0, 0]
 
 
 @torch.inference_mode()
@@ -396,6 +412,12 @@ class VideoStereoRenderer:
         self._prev_disp_lr: torch.Tensor | None = None
         self._prev_rgb_lr: torch.Tensor | None = None
         self._prev_snap_fg_lr: torch.Tensor | None = None  # [Hd, Wd] float32 in {0, 1} for P1-6 hysteresis
+        # Full-res temporal silhouette & Layer-1 background plate buffers (fp16 -> ~260 MB total VRAM!)
+        self._prev_disp_hr: torch.Tensor | None = None  # [H, W] float16
+        self._prev_rgb_hr: torch.Tensor | None = None  # [3, H, W] float16
+        self._bg_plate_rgb: torch.Tensor | None = None  # [3, H, W] float16
+        self._bg_plate_disp: torch.Tensor | None = None  # [H, W] float16
+        self._bg_plate_real: torch.Tensor | None = None  # [H, W] bool (True = real previously visible BG!)
 
     @property
     def current_ceiling_deg(self) -> float:
@@ -406,6 +428,11 @@ class VideoStereoRenderer:
         self._prev_disp_lr = None
         self._prev_rgb_lr = None
         self._prev_snap_fg_lr = None
+        self._prev_disp_hr = None
+        self._prev_rgb_hr = None
+        self._bg_plate_rgb = None
+        self._bg_plate_disp = None
+        self._bg_plate_real = None
 
     def _update_comfort_ceiling(self, radial_lr: torch.Tensor) -> ComfortConfig:
         """Compute smoothly-tracked horizon comfort ceiling without floor bias or frame pumping."""
@@ -447,11 +474,14 @@ class VideoStereoRenderer:
             return disp_lr, torch.ones_like(disp_lr)
 
         col_diff = (rgb_lr - self._prev_rgb_lr).abs().mean(dim=0)
-        motion_t = ((col_diff - 0.012) / 0.045).clamp(0.0, 1.0)
+        # 3x3 max-pool ensures thin moving contours release temporal lock immediately (zero ghost lag!)
+        cd_pad = torch.cat((col_diff[:, -1:], col_diff, col_diff[:, :1]), dim=1)[None, None]
+        col_diff_dil = F.max_pool2d(F.pad(cd_pad, (0, 0, 1, 1), mode="replicate"), kernel_size=3, stride=1)[0, 0]
+        motion_t = ((col_diff_dil - 0.012) / 0.055).clamp(0.0, 1.0)
         if base_alpha >= 0.99:
             smoothed = disp_lr
         else:
-            eff_alpha = base_alpha + (1.0 - base_alpha) * motion_t
+            eff_alpha = base_alpha + (0.92 - base_alpha) * motion_t
             smoothed = (1.0 - eff_alpha) * self._prev_disp_lr + eff_alpha * disp_lr
 
         self._prev_disp_lr = smoothed.clone()
@@ -497,7 +527,7 @@ class VideoStereoRenderer:
             signed_dir = 2.0 * self._prev_snap_fg_lr - 1.0  # +1 for FG, -1 for BG
             prev_bias_lr = torch.exp(math.log(hyst) * static_w * signed_dir)
 
-        # Level 1: 1440x720 (radius=3)
+        # Level 1: 1440x720 (radius=3, soft_ambiguous=True eliminates dark-on-dark binary coin-flips!)
         disp_1, _ = _bimodal_snap_anchored(
             disp_lr,
             _rgb_to_opponent(rgb_lr),
@@ -508,6 +538,7 @@ class VideoStereoRenderer:
             color_sigma=cfg.color_sigma,
             strip_h=disp_lr.shape[0],
             prev_fg_bias=prev_bias_lr,
+            soft_ambiguous=True,
         )
         # Update stored binary FG/BG label map at native depth grid for next frame's hysteresis
         mid0 = 0.5 * (d_max0 + d_min0)
@@ -537,6 +568,7 @@ class VideoStereoRenderer:
                 color_sigma=cfg.color_sigma,
                 strip_h=self.ldi_h,
                 prev_fg_bias=bias_2,
+                soft_ambiguous=True,
             )
         else:
             disp_2 = disp_1
@@ -561,7 +593,21 @@ class VideoStereoRenderer:
             color_sigma=cfg.color_sigma,
             strip_h=1440,
             prev_fg_bias=bias_hr,
+            soft_ambiguous=True,
         )
+
+        # Full-res motion-gated temporal silhouette lock (clamps any residual 1-2 px edge jitter!)
+        hr_alpha = float(self.vcfg.temporal_disp_hr_ema)
+        if hr_alpha < 0.99 and self._prev_disp_hr is not None and self._prev_rgb_hr is not None:
+            prev_rgb_f = self._prev_rgb_hr.to(torch.float32)
+            diff_hr = (rgb_hr - prev_rgb_f).abs().mean(dim=0)
+            # 5x5 max-pool releases temporal lock cleanly around moving heads/hands/helmets
+            dh_pad = torch.cat((diff_hr[:, -2:], diff_hr, diff_hr[:, :2]), dim=1)[None, None]
+            diff_hr_dil = F.max_pool2d(F.pad(dh_pad, (0, 0, 2, 2), mode="replicate"), kernel_size=5, stride=1)[0, 0]
+            mot_hr = ((diff_hr_dil - 0.015) / 0.060).clamp(0.0, 1.0)
+            eff_a_hr = hr_alpha + (0.95 - hr_alpha) * mot_hr
+            disp_hr = (1.0 - eff_a_hr) * self._prev_disp_hr.to(torch.float32) + eff_a_hr * disp_hr
+        self._prev_disp_hr = disp_hr.to(torch.float16)
 
         # Pure pixel-exact silhouette (fg_dilate_px=0, feather_px=0): analytical sub-pixel AA runs in render_ods_ldi
         alpha_hr = torch.ones((self.h, self.w), device=self.device, dtype=torch.float32)
@@ -569,13 +615,152 @@ class VideoStereoRenderer:
         return radial_hr, alpha_hr
 
     @torch.inference_mode()
+    def _update_temporal_bg_plate(
+        self,
+        src_rgb: torch.Tensor,  # [3, H, W]
+        spatial_bg_rgb: torch.Tensor,  # [3, H, W]
+        disp_hr: torch.Tensor,  # [H, W]
+        bg_disp_hr: torch.Tensor,  # [H, W]
+        fill_hole_hr: torch.Tensor,  # [H, W]
+        fg_occ_hr: torch.Tensor,  # [H, W]
+        verified_fill: torch.Tensor,  # [H, W]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Maintain a persistent temporal Layer-1 background plate to eliminate 50-Hz fill strobe!
+
+        1. Captures genuine unoccluded background pixels (excluding 4-px cliff halos) as real history
+           so when a person moves or sways, true previously-visible rock/foliage appears behind them!
+        2. Smooths persistent occluded-band fill temporally with a local background-motion-adaptive
+           EMA (`beta=0.10` on static backgrounds like `208`, ramping cleanly to `0.90` on fast
+           camera/road motion like `198`), eliminating mirror-candidate switching shimmer!
+        """
+        base_beta = float(self.vcfg.temporal_bg_plate_ema)
+        jump_thr = self.ldi_cfg.disp_jump_thresh
+
+        # Identify clean visible background pixels (excluding holes, foreground interiors, and 4-px cliff halos)
+        d_pad = torch.cat((disp_hr[:, -1:], disp_hr, disp_hr[:, :1]), dim=1)
+        is_cliff = (torch.maximum(torch.maximum(d_pad[:, :-2], d_pad[:, 1:-1]), d_pad[:, 2:]) - torch.minimum(torch.minimum(d_pad[:, :-2], d_pad[:, 1:-1]), d_pad[:, 2:])) > (0.65 * jump_thr)
+        c_pad = torch.cat((is_cliff[:, -4:], is_cliff, is_cliff[:, :4]), dim=1).float()[None, None]
+        near_cliff = F.max_pool2d(c_pad, kernel_size=(1, 9), stride=1)[0, 0] > 0.5
+        vis_clean_bg = (~fill_hole_hr) & (~fg_occ_hr) & (~near_cliff)
+
+        if (
+            base_beta >= 0.99
+            or self._bg_plate_rgb is None
+            or self._bg_plate_disp is None
+            or self._bg_plate_real is None
+            or self._prev_rgb_hr is None
+        ):
+            self._bg_plate_rgb = spatial_bg_rgb.to(torch.float16)
+            self._bg_plate_disp = bg_disp_hr.to(torch.float16)
+            self._bg_plate_real = vis_clean_bg.clone()
+            return spatial_bg_rgb, verified_fill
+
+        prev_plate = self._bg_plate_rgb.to(torch.float32)
+        prev_pdisp = self._bg_plate_disp.to(torch.float32)
+        prev_preal = self._bg_plate_real
+        prev_rgb_f = self._prev_rgb_hr.to(torch.float32)
+
+        # Estimate local background motion strictly on visible clean background pixels (coarse 1/16 grid, ~0.5 ms!)
+        # Stationary rocks behind a moving person keep `bg_mot ~ 0.004`, while moving road on `198` gets `bg_mot > 0.08`!
+        raw_diff = (src_rgb - prev_rgb_f).abs().mean(dim=0)
+        v_f = vis_clean_bg.to(torch.float32)
+        ch, cw = max(16, self.h // 16), max(32, self.w // 16)
+        num_c = F.interpolate((raw_diff * v_f)[None, None], size=(ch, cw), mode="area")
+        den_c = F.interpolate(v_f[None, None], size=(ch, cw), mode="area")
+        # Smooth 3x3 on coarse grid so occluded person interiors inherit surrounding background motion!
+        num_s = F.avg_pool2d(F.pad(num_c, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+        den_s = F.avg_pool2d(F.pad(den_c, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+        bg_mot_c = torch.where(den_s > 0.02, num_s / den_s.clamp_min(1e-4), torch.full_like(num_s, 0.04))
+        bg_mot_hr = F.interpolate(bg_mot_c, size=(self.h, self.w), mode="bilinear", align_corners=False)[0, 0]
+
+        mot_w = ((bg_mot_hr - 0.012) / 0.050).clamp(0.0, 1.0)  # 0 = static rock, 1 = fast moving road
+        eff_beta = base_beta + (0.90 - base_beta) * mot_w
+
+        # Depth compatibility: reuse plate only where stored background depth matches current Layer-1 bg depth
+        plate_compat = (prev_pdisp <= bg_disp_hr + 0.08) & (prev_pdisp >= bg_disp_hr - 0.14)
+        # If plate holds REAL previously photographed background and scene is static, trust it even more (beta * 0.5)!
+        hole_beta = torch.where(prev_preal, eff_beta * 0.5, eff_beta)
+        blended_hole = (1.0 - hole_beta.unsqueeze(0)) * prev_plate + hole_beta.unsqueeze(0) * spatial_bg_rgb
+
+        use_plate = fill_hole_hr & plate_compat
+        out_bg = torch.where(use_plate.unsqueeze(0), blended_hole, spatial_bg_rgb)
+        out_verified = verified_fill | (use_plate & prev_preal)
+
+        # Update persistent plate: refresh visible clean BG with real pixels, persist smoothed fill inside holes!
+        next_plate = torch.where(vis_clean_bg.unsqueeze(0), src_rgb, torch.where(fill_hole_hr.unsqueeze(0), out_bg, prev_plate))
+        next_pdisp = torch.where(vis_clean_bg, disp_hr, torch.where(use_plate, (1.0 - hole_beta) * prev_pdisp + hole_beta * bg_disp_hr, bg_disp_hr))
+        # Clear `real` flag when local background moves fast so stale pixels never stick on motorbike clips!
+        keep_real = prev_preal & plate_compat & (mot_w < 0.35)
+        next_preal = vis_clean_bg | (fill_hole_hr & keep_real)
+
+        self._bg_plate_rgb = next_plate.to(torch.float16)
+        self._bg_plate_disp = next_pdisp.to(torch.float16)
+        self._bg_plate_real = next_preal
+        return out_bg, out_verified
+
+    @torch.inference_mode()
+    def _prepare_smooth_continuous_radial(
+        self,
+        radial_lr: torch.Tensor,  # [Hd, Wd]
+        rgb_hr: torch.Tensor,  # [3, H, W]
+    ) -> torch.Tensor:
+        """Build temporally-locked, foreground-preserving smooth full-res radial depth for shimmer-free video!
+
+        Applies motion-gated temporal disparity smoothing, soft 1-px foreground max-dilation (pushing
+        the smooth continuous transition slightly onto the background so ears, hair, and thin poles
+        keep full foreground 3D depth), and circular Gaussian smoothing before bilinear upsampling.
+        """
+        d_lr = radial_lr.to(device=self.device, dtype=torch.float32)
+        disp_lr = torch.where(torch.isinf(d_lr), torch.zeros_like(d_lr), 1.0 / d_lr.clamp_min(0.20))
+
+        rgb_lr = F.interpolate(
+            rgb_hr.unsqueeze(0), size=disp_lr.shape, mode="bilinear", align_corners=False, antialias=True
+        ).squeeze(0)
+        disp_lr, _ = self._temporal_stabilize_disp(disp_lr, rgb_lr)
+
+        dil_w = float(self.vcfg.smooth_fg_dilate_weight)
+        if dil_w > 1e-4:
+            d_pad = torch.cat((disp_lr[:, -1:], disp_lr, disp_lr[:, :1]), dim=1)[None, None]
+            disp_dil = F.max_pool2d(F.pad(d_pad, (0, 0, 1, 1), mode="replicate"), kernel_size=3, stride=1)[0, 0]
+            disp_lr = (1.0 - dil_w) * disp_lr + dil_w * disp_dil
+
+        disp_smooth = _circular_gaussian_blur(
+            disp_lr,
+            radius=int(self.vcfg.smooth_blur_radius),
+            sigma=float(self.vcfg.smooth_blur_sigma),
+        )
+        disp_hr = F.interpolate(disp_smooth[None, None], size=(self.h, self.w), mode="bilinear", align_corners=False)[0, 0]
+        return torch.where(disp_hr <= 1e-4, torch.full_like(disp_hr, float("inf")), 1.0 / disp_hr.clamp_min(1e-5))
+
+    @torch.inference_mode()
     def render_frame(
         self,
         rgb_hr: torch.Tensor,  # [3, H, W] float32 in [0, 1] on GPU
         radial_lr: torch.Tensor,  # [Hd, Wd] float32 metric radial depth on GPU
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Render one crisp, temporally coherent stereoscopic Over-Under eye pair `(left_rgb, right_rgb)`."""
+        """Render one crisp, shimmer-free stereoscopic Over-Under eye pair `(left_rgb, right_rgb)`."""
         eff_comfort = self._update_comfort_ceiling(radial_lr)
+
+        if self.vcfg.render_mode == "smooth" or not self.vcfg.ldi_fill:
+            radial_hr = self._prepare_smooth_continuous_radial(radial_lr, rgb_hr)
+            fg_delta_hr = comfort_angular_shift(
+                radial_hr,
+                self.phi_hr,
+                config=eff_comfort,
+                apply_soft_knee=True,
+                auto_delta_max=False,
+                apply_far_taper=True,
+            )
+            out = render_ods_1d(
+                rgb_hr,
+                radial_hr,
+                fg_delta_hr,
+                fill_mode="background",
+                log_depth_jump_thresh=0.45,
+                max_segment_span=6,
+            )
+            return out.left_rgb, out.right_rgb
+
         radial_hr, alpha_hr = self._snap_coarse_to_full(radial_lr, rgb_hr)
 
         fg_delta_hr = comfort_angular_shift(
@@ -586,12 +771,6 @@ class VideoStereoRenderer:
             auto_delta_max=False,
             apply_far_taper=True,
         )
-
-        if not self.vcfg.ldi_fill:
-            from vr360.stereo.renderer import render_ods_1d
-
-            out = render_ods_1d(rgb_hr, radial_hr, fg_delta_hr, fill_mode="background")
-            return out.left_rgb, out.right_rgb
 
         (
             bg_radial_hr,
@@ -613,7 +792,7 @@ class VideoStereoRenderer:
             max_band_m=self.max_band_m,
             jump_thr=self.ldi_cfg.disp_jump_thresh,
         )
-        bg_rgb_hr, verified_fill = _fill_bg_mirror_1d_hr(
+        bg_rgb_spatial, verified_fill = _fill_bg_mirror_1d_hr(
             rgb_hr,
             fill_hole_hr,
             disp_hr,
@@ -622,6 +801,17 @@ class VideoStereoRenderer:
             fill_dr,
             jump_thr=self.ldi_cfg.disp_jump_thresh,
         )
+        bg_rgb_hr, verified_fill = self._update_temporal_bg_plate(
+            rgb_hr,
+            bg_rgb_spatial,
+            disp_hr,
+            bg_disp_hr,
+            fill_hole_hr,
+            fg_occ_hr,
+            verified_fill,
+        )
+        self._prev_rgb_hr = rgb_hr.to(torch.float16)
+
         # P1-1 Leak C + P1-3: Hide mixed 2-px outer rim on Layer 0 STRICTLY where a verified fill exists!
         alpha_clean = torch.where(bg_rim_hr & verified_fill, torch.zeros_like(alpha_hr), alpha_hr)
 
