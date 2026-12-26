@@ -75,6 +75,7 @@ def _bimodal_snap_anchored(
     disp_jump_rel: float,
     color_sigma: float,
     strip_h: int = 512,
+    prev_fg_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run one strictly anchored bimodal color-affinity snapping pass inside `eligible_mask`.
 
@@ -210,6 +211,10 @@ def _bimodal_snap_anchored(
             torch.full_like(rel_s, 1.45),
             torch.ones_like(rel_s),
         )
+        if prev_fg_bias is not None:
+            bias_s = prev_fg_bias[y0:y1]
+            fg_prior = fg_prior * bias_s.clamp_min(1.0)
+            bg_prior = bg_prior * (1.0 / bias_s.clamp_max(1.0).clamp_min(1e-3))
 
         choose_fg = (aff_fg * fg_prior) >= (aff_bg * bg_prior)
         snapped_s = torch.where(choose_fg, fg_val, bg_val)

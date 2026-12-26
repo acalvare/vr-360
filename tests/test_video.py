@@ -9,10 +9,14 @@ import numpy as np
 import pytest
 import torch
 
-from vr360.geometry.spherical import radial_r_to_planar_z
+from vr360.config import ComfortConfig
+from vr360.geometry.spherical import erp_angles, radial_r_to_planar_z
+from vr360.stereo.comfort import compute_auto_delta_max_rad
+from vr360.video.audit import audit_encoded_video
 from vr360.video.config import VideoConfig
 from vr360.video.depth import SphericalVideoDepthEstimator, cubemap_camera_specs
 from vr360.video.io import (
+    VideoFrameWriter,
     discover_erp_videos,
     find_ffmpeg,
     probe_video,
@@ -20,7 +24,7 @@ from vr360.video.io import (
     rgb_f32_to_p010le_gpu,
     yuv420p10le_to_rgb_f32_gpu,
 )
-from vr360.video.pipeline import convert_single_video
+from vr360.video.pipeline import CalibrationCurve, convert_single_video
 from vr360.video.render import VideoStereoRenderer, _fill_bg_mirror_1d_hr
 
 
@@ -260,11 +264,21 @@ def test_video_mirror_fill_zero_fg_bleed_and_8_view_cubemap() -> None:
     dist_l[90:170, 200:260] = cols[:, 200:260] - 199
     dist_r[90:170, 200:260] = 260 - cols[:, 200:260]
 
-    filled = _fill_bg_mirror_1d_hr(rgb, hole, disp, bg_disp, dist_l, dist_r, jump_thr=0.05)
+    filled, verified = _fill_bg_mirror_1d_hr(rgb, hole, disp, bg_disp, dist_l, dist_r, jump_thr=0.05)
+    assert bool(verified[90:170, 200:260].all()), "Expected verified background fill behind red subject"
     hole_rgb = filled[:, 90:170, 200:260]
     assert float(hole_rgb[0].max().item()) < 0.02, "Red foreground leaked into Layer-1 mirror fill!"
     assert float(hole_rgb[2].max().item()) < 0.02, "Blue neighbor leaked across narrow 24-px gap!"
     assert float(hole_rgb[1].mean().item()) > 0.55, "Background green texture was not preserved!"
+
+    # P1-1 Leak A regression: put bright magenta 300 px away outside hole; verify ZERO magenta bleeds into boundary!
+    rgb_mag = rgb.clone()
+    rgb_mag[0, :, :80] = 1.0
+    rgb_mag[1, :, :80] = 0.0
+    rgb_mag[2, :, :80] = 1.0
+    filled_m, _ = _fill_bg_mirror_1d_hr(rgb_mag, hole, disp, bg_disp, dist_l, dist_r, jump_thr=0.05)
+    assert float(filled_m[0, 90:170, 200:260].max().item()) < 0.02, "Remote non-hole magenta leaked via 3x3 smoothing!"
+    assert float(filled_m[2, 90:170, 200:260].max().item()) < 0.02, "Remote non-hole blue leaked via 3x3 smoothing!"
 
     # Also smoke-test full `VideoStereoRenderer` end-to-end on this scene (zero NaNs, crisp stereo shift)
     vcfg = VideoConfig(work_width=w, work_height=h, ldi_scale=0.5)
@@ -274,3 +288,82 @@ def test_video_mirror_fill_zero_fg_bleed_and_8_view_cubemap() -> None:
     assert left.shape == (3, h, w) and right.shape == (3, h, w)
     assert torch.isfinite(left).all() and torch.isfinite(right).all()
     assert float((left - right).abs().mean().item()) > 0.005
+
+
+def test_p0_1_calibrate_before_far_clamp_and_p1_4_horizon_comfort_ceiling() -> None:
+    """Verify P0-1 (far depth 15-45m preserved after calibration) and P1-4 (floor excluded from video ceiling)."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # P0-1: Raw 60 m with scale a=3.53 -> calibrated 17.0 m MUST stay finite (never clamped to +inf!)
+    cfg = VideoConfig(eq_face_size=140, pole_face_size=140, depth_width=128, depth_height=64, sky_far_m=50.0)
+
+    class _FarStub:
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            b, t, _, h, w = x.shape
+            return torch.full((b, t, h, w), 60.0, device=x.device, dtype=torch.float32)
+
+    est = SphericalVideoDepthEstimator(config=cfg, device=device, model=_FarStub())
+    est.reset_stream()
+    frames = torch.rand((4, 3, 64, 128), device=device)
+    cal = CalibrationCurve(times_s=(0.0, 1.0), log_scales=(float(np.log(3.53)), float(np.log(3.53))), pearson_r=0.95, max_anchor_jump_log=0.0)
+    scales = cal.scale_at_times([0.0, 0.25, 0.5, 0.75], device=device)
+    d_out = est.process_window_step(frames, frame_scales=scales, is_final=True)
+    eq = d_out[:, 20:44, :]
+    assert torch.isfinite(eq).all(), "P0-1 regression: raw 60 m with a=3.53 was prematurely clamped to +inf!"
+    med_m = float(eq.median().item())
+    assert 14.0 < med_m < 24.0, f"Expected calibrated ~17-20 m, got {med_m:.2f} m"
+
+    # P1-4: Close ground floor (-55° elevation, 1.1 m) must NOT pull down video ceiling when auto_phi_limit_deg=40°!
+    h_d, w_d = 128, 256
+    _, phi = erp_angles(h_d, w_d, device=device, dtype=torch.float32)
+    # Scene: distant 8.0 m horizon, close 1.1 m floor at phi < -45°
+    radial = torch.full((h_d, w_d), 8.0, device=device, dtype=torch.float32)
+    radial[phi < float(np.deg2rad(-45.0)), :] = 1.1
+    _, info_full = compute_auto_delta_max_rad(radial, phi, ComfortConfig(auto_phi_limit_deg=None))
+    _, info_horiz = compute_auto_delta_max_rad(radial, phi, ComfortConfig(auto_phi_limit_deg=40.0))
+    assert info_full["raw_near_deg"] > 1.0, "Expected full-sphere 75° band to be driven by floor"
+    assert info_horiz["raw_near_deg"] < 0.4, "Horizon 40° band must ignore floor right below camera!"
+
+
+def test_audit_video_flags_flat_2d_and_passes_stereo(tmp_path: Path) -> None:
+    """Verify automated `audit_encoded_video` rejects flat 2D outputs and passes valid stereo clips."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA NVENC required")
+    ffmpeg = find_ffmpeg()
+    src_mp4 = tmp_path / "src_360.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=512x256:rate=30:duration=0.3",
+            "-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            str(src_mp4),
+        ],
+        check=True,
+    )
+
+    dev = torch.device("cuda")
+    yy, xx = torch.meshgrid(torch.linspace(0, 1, 256, device=dev), torch.linspace(0, 1, 512, device=dev), indexing="ij")
+    base = torch.stack((0.5 + 0.4 * torch.sin(xx * 40.0), 0.5 + 0.4 * torch.cos(yy * 25.0), 0.5 + 0.4 * torch.sin((xx + yy) * 30.0)), dim=0)
+
+    # 1. Flat 2D fake Over-Under (L == R) MUST FAIL with FLAT_STEREO
+    flat_mp4 = tmp_path / "flat_TB_360.mp4"
+    with VideoFrameWriter(flat_mp4, eye_width=512, eye_height=256, fps_str="30/1", codec="av1") as wr:
+        for _ in range(9):
+            wr.write_eye_pair(base, base)
+    rep_flat = audit_encoded_video(src_mp4, flat_mp4, audit_dir=tmp_path / "audit_flat", n_frames=4, use_models=False)
+    assert rep_flat["verdict"] == "FAIL"
+    assert any(f["code"] == "FLAT_STEREO" for f in rep_flat["findings"])
+
+    # 2. Valid shifted stereo clip (pole caps mono, equator shifted cleanly by 10 px) MUST NOT fail!
+    stereo_mp4 = tmp_path / "good_TB_360.mp4"
+    left = base.clone()
+    right = base.clone()
+    # Shift equatorial band [40..216] cleanly with positive ODS eye sign (x_L = x_R + 10)
+    left[:, 40:216, :] = torch.roll(base[:, 40:216, :], shifts=5, dims=2)
+    right[:, 40:216, :] = torch.roll(base[:, 40:216, :], shifts=-5, dims=2)
+    with VideoFrameWriter(stereo_mp4, eye_width=512, eye_height=256, fps_str="30/1", codec="av1") as wr:
+        for _ in range(9):
+            wr.write_eye_pair(left, right)
+    rep_good = audit_encoded_video(src_mp4, stereo_mp4, audit_dir=tmp_path / "audit_good", n_frames=4, use_models=False)
+    assert rep_good["verdict"] != "FAIL", f"Unexpected QA failure: {rep_good['findings']}"

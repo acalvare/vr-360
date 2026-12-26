@@ -1278,6 +1278,26 @@ def bakeoff(
 )
 @click.option("--start", "start_s", type=float, default=None, help="Optional trim start time in seconds.")
 @click.option("--duration", "duration_s", type=float, default=None, help="Optional trim duration in seconds.")
+@click.option(
+    "--knee-deg",
+    type=float,
+    default=1.35,
+    show_default=True,
+    help="Soft-knee linear threshold in deg/eye (hard Quest 3 cap remains 1.90 deg).",
+)
+@click.option(
+    "--segment-seconds",
+    type=float,
+    default=60.0,
+    show_default=True,
+    help="Checkpoint long clips into resumable N-second segments (0 = single fragmented file).",
+)
+@click.option(
+    "--telemetry/--no-telemetry",
+    default=True,
+    show_default=True,
+    help="Write per-chunk JSON telemetry next to each output MP4 (used by audit-video).",
+)
 @click.option("--recursive/--no-recursive", default=True, show_default=True, help="Mirror nested input subfolders.")
 @click.option("--resume/--overwrite", default=True, show_default=True, help="Skip clips already converted in output.")
 @click.option("--clip", type=str, default="", help="Optional substring filter to convert specific clip(s).")
@@ -1294,6 +1314,9 @@ def convert_video(
     depth_stride: int,
     start_s: float | None,
     duration_s: float | None,
+    knee_deg: float,
+    segment_seconds: float,
+    telemetry: bool,
     recursive: bool,
     resume: bool,
     clip: str,
@@ -1330,6 +1353,9 @@ def convert_video(
         codec=codec,
         encoder=encoder,
         depth_stride=depth_stride,
+        comfort_knee_deg=knee_deg,
+        segment_seconds=segment_seconds,
+        write_telemetry=telemetry,
         start_s=start_s,
         duration_s=duration_s,
     )
@@ -1353,7 +1379,7 @@ def convert_video(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     click.echo(
         f"Loading Metric-Video-Depth-Anything ({encoder.upper()}) on {device} "
-        f"[preset={preset}, max={eff_w}x{eff_h * 2}, codec={codec.upper()} 10-bit]..."
+        f"[preset={preset}, max={eff_w}x{eff_h * 2}, codec={codec.upper()} 10-bit, knee={knee_deg:.2f}°]..."
     )
     depth_est = SphericalVideoDepthEstimator(config=vcfg, device=device)
     depth_est.load()
@@ -1371,7 +1397,7 @@ def convert_video(
             out_mp4,
             config=vcfg,
             depth_estimator=depth_est,
-            comfort_cfg=ComfortConfig(),
+            comfort_cfg=None,
             device=device,
             echo=click.echo,
         )
@@ -1382,6 +1408,86 @@ def convert_video(
         )
         if device.type == "cuda":
             torch.cuda.empty_cache()
+
+
+@main.command("audit-video")
+@click.option("--source", "src_mp4", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--output", "out_mp4", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option(
+    "--audit-dir",
+    type=click.Path(path_type=Path),
+    default=Path("output/video_audit"),
+    show_default=True,
+)
+@click.option("--src-start", "src_start_s", type=float, default=0.0, show_default=True, help="Trim offset used on source.")
+@click.option("--audit-time", "audit_t_s", type=float, default=None, help="Timestamp inside output clip to audit.")
+@click.option("--frames", "n_frames", type=int, default=8, show_default=True, help="Consecutive frames for flow flicker check.")
+@click.option(
+    "--crop",
+    "extra_crops",
+    multiple=True,
+    help="Optional fixed torture crop(s) in `name:cx_frac:cy_frac` format (repeatable).",
+)
+@click.option("--no-models", is_flag=True, default=False, help="Skip FasterRCNN/RAFT (fast offline geometry-only mode).")
+def audit_video_cmd(
+    src_mp4: Path,
+    out_mp4: Path,
+    audit_dir: Path,
+    src_start_s: float,
+    audit_t_s: float | None,
+    n_frames: int,
+    extra_crops: tuple[str, ...],
+    no_models: bool,
+) -> None:
+    """Run the independent automated QA gate on an encoded 3D 360° Over-Under video."""
+    from vr360.video.audit import audit_encoded_video
+
+    parsed_crops: list[tuple[str, float, float]] = []
+    for spec in extra_crops:
+        parts = spec.split(":")
+        if len(parts) != 3:
+            raise click.ClickException(f"Invalid --crop {spec!r}; expected name:cx_frac:cy_frac")
+        parsed_crops.append((parts[0], float(parts[1]), float(parts[2])))
+
+    report = audit_encoded_video(
+        src_mp4,
+        out_mp4,
+        audit_dir=audit_dir,
+        src_start_s=src_start_s,
+        audit_t_s=audit_t_s,
+        n_frames=n_frames,
+        fixed_crops=parsed_crops or None,
+        use_models=(not no_models),
+    )
+    click.echo(f"=== Video QA Verdict: {report['verdict']} ({out_mp4.name}) ===")
+    g = report["geometry"]
+    click.echo(
+        f"  Geometry: stereo|L-R|={g['global_stereo_lr']:.4f} | pole_cap={g['pole_cap_lr']:.5f} | "
+        f"seam={g['wrap_seam_jump']:.4f} | zenith_step={g['zenith_row_step']:.5f} | people={report['people_detected']}"
+    )
+    for c in report["crops"]:
+        pm = c["person_metrics"]
+        p_str = (
+            f" | person_shift={pm['median_lr_shift_px']:.1f}px relief_iqr={pm['interior_relief_iqr_px']:.1f}px "
+            f"h={pm['implied_height_m']:.2f}m"
+            if pm
+            else ""
+        )
+        click.echo(
+            f"  [{c['name']}] flow({c['flow_method']}) excess={c['excess_flow_flicker_mean']:.5f} "
+            f"p99={c['excess_flow_flicker_p99']:.5f} | shift_p10/50/90={c['lr_shift_px_p10_p50_p90']} | "
+            f"v_disp={c['vertical_disparity_px']:.1f}px | aniso={c['fill_anisotropy']['anisotropy_ratio']:.2f}{p_str}"
+        )
+    if report["telemetry"]:
+        t = report["telemetry"]
+        click.echo(
+            f"  Telemetry: chunks={t['num_chunks']} | med={t['median_chunk_s']:.1f}s max={t['max_chunk_s']:.1f}s "
+            f"({t['chunk_outlier_ratio']:.2f}x) | peak_vram={t['peak_vram_gb']:.2f}GB | ceil={t['comfort_ceiling_min_max_deg']}"
+        )
+    for f in report["findings"]:
+        click.echo(f"  [{f['level']}] {f['code']}: {f['message']}")
+    if report["verdict"] == "FAIL":
+        raise click.ClickException("Video QA gate FAILED. Inspect findings and audit sheets above.")
 
 
 if __name__ == "__main__":

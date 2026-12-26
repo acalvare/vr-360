@@ -56,6 +56,9 @@ class VideoInfo:
     color_space: str
     color_primaries: str
     color_transfer: str
+    color_range: str = "tv"
+    avg_fps: float = 0.0
+    is_vfr: bool = False
 
 
 def find_ffmpeg(explicit_path: str | None = None) -> str:
@@ -121,9 +124,30 @@ def probe_video(path: str | Path, *, ffprobe_path: str | None = None) -> VideoIn
 
     width = int(v_stream["width"])
     height = int(v_stream["height"])
-    fps_str = str(v_stream.get("r_frame_rate") or v_stream.get("avg_frame_rate") or "30/1")
-    fps_frac = Fraction(fps_str)
-    fps = float(fps_frac)
+    r_fps_str = str(v_stream.get("r_frame_rate") or "0/1")
+    avg_fps_str = str(v_stream.get("avg_frame_rate") or "0/1")
+
+    def _safe_frac(s: str) -> tuple[str, float]:
+        try:
+            f = Fraction(s)
+            if f > 0:
+                return s, float(f)
+        except (ValueError, ZeroDivisionError):
+            pass
+        return "", 0.0
+
+    r_str, r_fps = _safe_frac(r_fps_str)
+    a_str, a_fps = _safe_frac(avg_fps_str)
+    # Only fall back to avg_frame_rate if r_frame_rate is missing or a bogus VFR timebase (>240 fps)
+    is_vfr = bool(r_fps > 0 and a_fps > 0 and (r_fps > 240.0 or (abs(r_fps - a_fps) / max(a_fps, 1e-3) > 0.05 and r_fps > 120.0)))
+    if is_vfr:
+        fps_str, fps = a_str, a_fps
+    elif r_fps > 0:
+        fps_str, fps = r_str, r_fps
+    elif a_fps > 0:
+        fps_str, fps = a_str, a_fps
+    else:
+        fps_str, fps = "30/1", 30.0
 
     fmt = data.get("format", {})
     duration_s = float(v_stream.get("duration") or fmt.get("duration") or 0.0)
@@ -132,6 +156,9 @@ def probe_video(path: str | Path, *, ffprobe_path: str | None = None) -> VideoIn
         frame_count = int(nb_frames_raw)
     else:
         frame_count = max(1, int(round(duration_s * fps))) if duration_s > 0 else 0
+
+    color_transfer = str(v_stream.get("color_transfer", "bt709") or "bt709").lower()
+    color_range = str(v_stream.get("color_range", "tv") or "tv").lower()
 
     return VideoInfo(
         path=path,
@@ -146,8 +173,21 @@ def probe_video(path: str | Path, *, ffprobe_path: str | None = None) -> VideoIn
         has_audio=has_audio,
         color_space=str(v_stream.get("color_space", "bt709") or "bt709"),
         color_primaries=str(v_stream.get("color_primaries", "bt709") or "bt709"),
-        color_transfer=str(v_stream.get("color_transfer", "bt709") or "bt709"),
+        color_transfer=color_transfer,
+        color_range=color_range,
+        avg_fps=a_fps if a_fps > 0 else fps,
+        is_vfr=is_vfr,
     )
+
+
+def validate_video_color_profile(info: VideoInfo) -> None:
+    """Fail loudly on unsupported HDR/log transfer profiles rather than mis-tagging as BT.709."""
+    trc = info.color_transfer.lower()
+    if trc in ("smpte2084", "arib-std-b67"):
+        raise ValueError(
+            f"Unsupported HDR transfer ({info.color_transfer}) in {info.path.name}. "
+            "Export as SDR BT.709 (Rec.709) from Insta360 Studio first."
+        )
 
 
 def resolve_video_dimensions(
@@ -218,8 +258,9 @@ def yuv420p10le_to_rgb_f32_gpu(
     if len(raw_bytes) != expected:
         raise ValueError(f"Expected {expected} bytes for yuv420p10le {width}x{height}, got {len(raw_bytes)}")
 
-    # Single writable buffer -> zero redundant per-plane CPU copies!
-    buf = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint16).to(device=device, dtype=torch.float32)
+    # Transfer compact uint16 to GPU FIRST, then cast to float32 on GPU (avoids 100 MB CPU cast!)
+    buf_u16 = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint16).to(device=device)
+    buf = buf_u16.to(torch.float32)
     y_u16 = buf[:y_elems].reshape(height, width)
     u_u16 = buf[y_elems : y_elems + uv_elems].reshape(uv_h, uv_w)
     v_u16 = buf[y_elems + uv_elems :].reshape(uv_h, uv_w)
@@ -295,6 +336,8 @@ class VideoFrameReader:
         target_height: int,
         start_s: float | None = None,
         duration_s: float | None = None,
+        fps_str: str | None = None,
+        in_color_range: str | None = None,
         hwaccel: bool = True,
         ffmpeg_path: str | None = None,
     ) -> None:
@@ -303,6 +346,8 @@ class VideoFrameReader:
         self.height = int(target_height)
         self.start_s = start_s
         self.duration_s = duration_s
+        self.fps_str = fps_str
+        self.in_color_range = in_color_range
         self.hwaccel = hwaccel
         self.ffmpeg_exe = find_ffmpeg(ffmpeg_path)
         self.frame_bytes = (self.width * self.height + 2 * (self.width // 2) * (self.height // 2)) * 2
@@ -318,10 +363,15 @@ class VideoFrameReader:
         cmd.extend(["-i", str(self.video_path)])
         if self.duration_s is not None and self.duration_s > 0:
             cmd.extend(["-t", f"{self.duration_s:.6f}"])
+        scale_filter = f"scale={self.width}:{self.height}:flags=bilinear:out_range=tv"
+        if self.in_color_range in ("pc", "jpeg", "full"):
+            scale_filter = f"scale={self.width}:{self.height}:flags=bilinear:in_range=full:out_range=tv"
+        if self.fps_str:
+            cmd.extend(["-fps_mode", "cfr", "-r", self.fps_str])
         cmd.extend(
             [
                 "-vf",
-                f"scale={self.width}:{self.height}:flags=bilinear",
+                scale_filter,
                 "-pix_fmt",
                 "yuv420p10le",
                 "-f",
@@ -397,6 +447,7 @@ class VideoFrameWriter:
         audio_source_path: Path | None = None,
         start_s: float | None = None,
         duration_s: float | None = None,
+        fragmented: bool = False,
         ffmpeg_path: str | None = None,
     ) -> None:
         self.out_path = Path(out_path)
@@ -411,6 +462,7 @@ class VideoFrameWriter:
         self.audio_source_path = audio_source_path
         self.start_s = start_s
         self.duration_s = duration_s
+        self.fragmented = bool(fragmented)
         self.ffmpeg_exe = find_ffmpeg(ffmpeg_path)
         self._proc: subprocess.Popen[bytes] | None = None
         self._write_q: queue.Queue[bytes | None] | None = None
@@ -499,9 +551,13 @@ class VideoFrameWriter:
         else:
             cmd.extend(["-map", "0:v:0"])
 
+        gop_frames = max(24, int(round(float(Fraction(self.fps_str)) * 2.0)))
+        movflags = "+frag_keyframe+empty_moov+default_base_moof" if self.fragmented else "+faststart"
         cmd.extend(
             [
                 *codec_args,
+                "-g",
+                str(gop_frames),
                 "-color_range",
                 "tv",
                 "-color_primaries",
@@ -511,7 +567,7 @@ class VideoFrameWriter:
                 "-colorspace",
                 "bt709",
                 "-movflags",
-                "+faststart",
+                movflags,
                 str(self.out_path),
             ]
         )
@@ -568,3 +624,73 @@ class VideoFrameWriter:
             self._proc = None
             self._write_q = None
             self._writer_thread = None
+
+
+def remux_faststart_mp4(
+    src_mp4: Path,
+    dst_mp4: Path,
+    *,
+    ffmpeg_path: str | None = None,
+) -> None:
+    """Losslessly remux a fragmented MP4 into a standard +faststart MP4 via -c copy."""
+    exe = find_ffmpeg(ffmpeg_path)
+    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_mp4),
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(dst_mp4),
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def concat_mp4_segments(
+    segment_paths: list[Path],
+    dst_mp4: Path,
+    *,
+    audio_source_path: Path | None = None,
+    start_s: float | None = None,
+    duration_s: float | None = None,
+    ffmpeg_path: str | None = None,
+) -> None:
+    """Losslessly concatenate independent video-only segments and mux original audio with +faststart."""
+    if not segment_paths:
+        raise ValueError("concat_mp4_segments requires at least one segment")
+    exe = find_ffmpeg(ffmpeg_path)
+    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+    list_file = segment_paths[0].parent / "concat_list.txt"
+    lines = [f"file '{p.resolve().as_posix()}'" for p in segment_paths]
+    list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    cmd: list[str] = [
+        exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(list_file),
+    ]
+    if audio_source_path is not None:
+        if start_s is not None and start_s > 0:
+            cmd.extend(["-ss", f"{start_s:.6f}"])
+        cmd.extend(["-i", str(audio_source_path)])
+        if duration_s is not None and duration_s > 0:
+            cmd.extend(["-t", f"{duration_s:.6f}"])
+        cmd.extend(["-map", "0:v:0", "-map", "1:a?", "-c:v", "copy", "-c:a", "copy", "-shortest"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-c:v", "copy"])
+    cmd.extend(["-movflags", "+faststart", str(dst_mp4)])
+    subprocess.run(cmd, check=True)

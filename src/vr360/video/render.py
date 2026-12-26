@@ -1,14 +1,15 @@
-"""Fast, flicker-free GPU 360° video stereo ODS renderer with mirror-texture background fill.
+"""Fast, temporally coherent GPU 360° video stereo ODS renderer with depth-guarded mirror fill.
 
-Fixes every visual defect caught on M2 1:1 people crops:
-1. ZERO monotone grey borders: replaces global push-pull mush with **full-resolution
-   horizontal background mirror-texture extension** (`_fill_bg_mirror_1d`), copying real
-   textured rock/foliage/road pixels from the background side of each cliff inward into the
-   narrow occluded Layer-1 band (zero grey mud, zero barcode streaks, 100% temporally steady!).
-2. ZERO 4x4 LEGO stair-steps: performs clean multi-level original-anchored edge snapping
-   (`1440x720` -> `2880x1440` -> vectorized 3x3 `5760x2880` refinement) + gentle 2-px boundary
-   alpha feathering so every head/hair/shoulder silhouette locks cleanly to full-res pixels!
-3. Smooth clip-locked comfort ceiling + gentle color-gated temporal disparity stabilization.
+Implements Phase 1 audit correctness fixes:
+1. P1-1 / P1-2: Full-resolution horizontal background mirror-texture fill (`_fill_bg_mirror_1d_hr`)
+   with growing-margin true mirrors (`2d + m`, eliminating horizontal barcode streaks), nearest-verified
+   depth-guarded row scan fallback (never copying unverified foreground color into narrow gaps), and
+   masked normalized 3x3 smoothing strictly inside `eff_hole` (zero foreign-pixel boundary bleed).
+2. P1-3: Color-line gated 2-px outer background rim (`alpha = 0` strictly where a rim pixel is a
+   genuinely mixed foreground/background transition, not a local thin-structure peak, AND has a
+   verified background fill), erasing anti-aliased ear/jacket ghosts without eating poles or gaps.
+3. P1-4 / P1-6: Horizon-focused comfort ceiling (`|phi| < 40°`), clip-constant `max_band`, and
+   motion-gated temporal snap-label hysteresis (`prev_fg_bias`) to eliminate static silhouette boil.
 """
 
 from __future__ import annotations
@@ -42,34 +43,26 @@ def _fill_bg_mirror_1d_hr(
     *,
     jump_thr: float = 0.05,
     edge_margin_px: int = 8,
-) -> torch.Tensor:
-    """Fill `hole_mask` at FULL resolution via depth-guarded horizontal background mirror texture!
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fill `hole_mask` at full resolution via depth-guarded mirrors + masked 3x3 smoothing (P1-1, P1-2).
 
-    Every candidate background sample `(y, cand_x)` is verified at EXACT full resolution against:
-      1. `~hole_mask[y, cand_x]` (never sample inside an occluded hole),
-      2. `disp_hr[y, cand_x] <= bg_disp_hr[y, x] + 0.35 * jump_thr` (exact per-pixel depth guard
-         — automatically rejects neighboring foreground people, ears, and hair!),
-      3. `~cliff_halo_hr[y, cand_x]` (5-px horizontal guard outside every full-res depth cliff —
-         never samples camera sharpening halos or residual 2-px silhouette fringes!).
-
-    Uses a priority candidate ladder `[mirror, edge+8, edge+14, edge+22, edge+34, edge+52]` and
-    falls back cleanly to the opposite unobstructed side whenever one side is blocked by another
-    foreground object (e.g., narrow gaps between two people's heads).
+    Returns:
+        `(filled_rgb [3, H, W], verified_mask [H, W])`, where `verified_mask` is True strictly where
+        a depth-verified clean background pixel was found on at least one side.
     """
-    if not bool(hole_mask.any()):
-        return src_rgb
-
     _, h, w = src_rgb.shape
     device = src_rgb.device
-    inf_dist = 10000
+    if not bool(hole_mask.any()):
+        return src_rgb, torch.zeros((h, w), device=device, dtype=torch.bool)
 
+    inf_dist = 10000
     has_l = (dist_l < inf_dist) & hole_mask
     has_r = (dist_r < inf_dist) & hole_mask
     eff_hole = has_l | has_r
     if not bool(eff_hole.any()):
-        return src_rgb
+        return src_rgb, torch.zeros((h, w), device=device, dtype=torch.bool)
 
-    # Exact full-resolution 1D horizontal depth-cliff guard (±5 px around every real cliff)
+    # Exact full-resolution 1D horizontal depth-cliff guard (+-5 px around every real cliff)
     d_pad = torch.cat((disp_hr[:, -1:], disp_hr, disp_hr[:, :1]), dim=1)
     d_hmax = torch.maximum(torch.maximum(d_pad[:, :-2], d_pad[:, 1:-1]), d_pad[:, 2:])
     d_hmin = torch.minimum(torch.minimum(d_pad[:, :-2], d_pad[:, 1:-1]), d_pad[:, 2:])
@@ -80,48 +73,54 @@ def _fill_bg_mirror_1d_hr(
     hole_flat = eff_hole.reshape(-1)
     halo_flat = cliff_halo_hr.reshape(-1)
     disp_flat = disp_hr.reshape(-1)
-    bg_disp_lim = bg_disp_hr + (0.35 * jump_thr)
+    bg_disp_lim_flat = (bg_disp_hr + (0.35 * jump_thr)).reshape(-1)
 
     xs = torch.arange(w, device=device, dtype=torch.int32)[None, :].expand(h, w)
     row_base = (torch.arange(h, device=device, dtype=torch.int64) * w)[:, None]
     rgb_flat = src_rgb.reshape(3, h * w)
 
     def _pick_side(dist_s: torch.Tensor, sign: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Search priority offsets on left (`sign=-1`) or right (`sign=+1`) side of the cliff."""
+        """Search growing-margin mirror offsets first, then verified outward row scan (zero streaks!)."""
         d_c = dist_s.clamp(1, 256)
-        # Priority offsets: true mirror texture first, then stepped clean background offsets
-        strict_offsets = (
+        # Growing-margin true mirrors (`2*d + m`): every candidate preserves real spatial texture (P1-2)
+        strict_mirror_offsets = (
             2 * d_c + edge_margin_px,
+            2 * d_c + edge_margin_px + 8,
+            2 * d_c + edge_margin_px + 20,
+            2 * d_c + edge_margin_px + 36,
+            2 * d_c + edge_margin_px + 60,
+        )
+        # Depth-verified outward row scan (strictly requires `~hole & disp <= bg_disp_lim`, NEVER unverified FG!)
+        verified_scan_offsets = (
+            2 * d_c + 4,
             d_c + edge_margin_px,
-            d_c + edge_margin_px + 6,
-            d_c + edge_margin_px + 14,
-            d_c + edge_margin_px + 26,
+            d_c + edge_margin_px + 10,
+            d_c + edge_margin_px + 24,
             d_c + edge_margin_px + 44,
+            d_c + edge_margin_px + 72,
+            d_c + edge_margin_px + 112,
+            d_c + 4,
+            d_c + 2,
         )
-        # Relaxed depth-only fallback (drops 5-px cliff halo guard for ultra-narrow 4-px slits)
-        relaxed_offsets = (
-            d_c + 6,
-            d_c + 3,
-        )
-        best_idx = (row_base + torch.remainder(xs + sign * (d_c + edge_margin_px), w).to(torch.int64))
+        best_idx = row_base + xs.to(torch.int64)
         found = torch.zeros((h, w), device=device, dtype=torch.bool)
 
-        for off in strict_offsets:
+        for off in strict_mirror_offsets:
             cand_x = torch.remainder(xs + sign * off, w).to(torch.int64)
             cand_flat = (row_base + cand_x).reshape(-1)
             ok = (
                 (~hole_flat[cand_flat])
                 & (~halo_flat[cand_flat])
-                & (disp_flat[cand_flat] <= bg_disp_lim.reshape(-1))
+                & (disp_flat[cand_flat] <= bg_disp_lim_flat)
             ).reshape(h, w)
             take = ok & (~found)
             best_idx = torch.where(take, row_base + cand_x, best_idx)
             found = found | take
 
-        for off in relaxed_offsets:
+        for off in verified_scan_offsets:
             cand_x = torch.remainder(xs + sign * off, w).to(torch.int64)
             cand_flat = (row_base + cand_x).reshape(-1)
-            ok = ((~hole_flat[cand_flat]) & (disp_flat[cand_flat] <= bg_disp_lim.reshape(-1))).reshape(h, w)
+            ok = ((~hole_flat[cand_flat]) & (disp_flat[cand_flat] <= bg_disp_lim_flat)).reshape(h, w)
             take = ok & (~found)
             best_idx = torch.where(take, row_base + cand_x, best_idx)
             found = found | take
@@ -132,11 +131,10 @@ def _fill_bg_mirror_1d_hr(
     rgb_l, ok_l = _pick_side(dist_l, -1)
     rgb_r, ok_r = _pick_side(dist_r, +1)
 
-    # Prefer strictly verified background sides; fall back to opposite side if one side is blocked!
     use_l = has_l & ok_l
     use_r = has_r & ok_r
     both_ok = use_l & use_r
-    any_ok = use_l | use_r
+    verified = use_l | use_r
 
     dl_f = dist_l.clamp(1, 256).to(torch.float32)
     dr_f = dist_r.clamp(1, 256).to(torch.float32)
@@ -147,30 +145,37 @@ def _fill_bg_mirror_1d_hr(
         w_l * rgb_l + (1.0 - w_l) * rgb_r,
         torch.where(use_l.unsqueeze(0), rgb_l, rgb_r),
     )
-    # Ultra-rare fallback if both sides were surrounded by foreground (still blends by distance)
-    blend_fb = torch.where(
-        (has_l & has_r).unsqueeze(0),
-        w_l * rgb_l + (1.0 - w_l) * rgb_r,
-        torch.where(has_l.unsqueeze(0), rgb_l, rgb_r),
-    )
-    fill_rgb = torch.where(any_ok.unsqueeze(0), blend_ok, blend_fb)
 
-    # Gentle 3x3 smoothing strictly inside `eff_hole` softens any mirror fold seam while keeping texture
-    pad_f = torch.cat((fill_rgb[..., -1:], fill_rgb, fill_rgb[..., :1]), dim=-1)
-    pad_f = F.pad(pad_f.unsqueeze(0), (0, 0, 1, 1), mode="replicate")
-    fill_soft = F.avg_pool2d(pad_f, kernel_size=3, stride=1).squeeze(0)
-    fill_rgb = 0.55 * fill_rgb + 0.45 * fill_soft
+    # For rare pixels where NEITHER side had a verified sample, keep original `src_rgb` (never unverified FG!)
+    raw_fill = torch.where(verified.unsqueeze(0), blend_ok, src_rgb)
 
-    return torch.where(eff_hole.unsqueeze(0), fill_rgb, src_rgb)
+    # P1-1 LEAK A FIX: Masked normalized 3x3 smoothing STRICTLY over verified hole pixels!
+    # Zero non-hole pixels (which previously held remote 264..520 px samples) can ever enter the blur!
+    mask_f = verified.to(torch.float32).unsqueeze(0)  # [1, H, W]
+    num_in = raw_fill * mask_f
+    pad_num = torch.cat((num_in[..., -1:], num_in, num_in[..., :1]), dim=-1)
+    pad_num = F.pad(pad_num.unsqueeze(0), (0, 0, 1, 1), mode="replicate")
+    pad_den = torch.cat((mask_f[..., -1:], mask_f, mask_f[..., :1]), dim=-1)
+    pad_den = F.pad(pad_den.unsqueeze(0), (0, 0, 1, 1), mode="replicate")
+
+    avg_num = F.avg_pool2d(pad_num, kernel_size=3, stride=1).squeeze(0)
+    avg_den = F.avg_pool2d(pad_den, kernel_size=3, stride=1).squeeze(0)
+    fill_soft = avg_num / avg_den.clamp_min(1e-6)
+    fill_smooth = 0.55 * raw_fill + 0.45 * fill_soft
+
+    out_rgb = torch.where(verified.unsqueeze(0), fill_smooth, src_rgb)
+    return out_rgb, verified
 
 
 @torch.inference_mode()
 def _build_video_ldi_geometry(
+    src_rgb: torch.Tensor,  # [3, H, W] full-res RGB (used for P1-3 color-line rim gating)
     radial_hr: torch.Tensor,  # [H, W]
     delta_hr: torch.Tensor,  # [H, W]
     *,
     ldi_h: int,
     ldi_w: int,
+    max_band_m: int,
     jump_thr: float = 0.05,
 ) -> tuple[
     torch.Tensor,
@@ -184,21 +189,17 @@ def _build_video_ldi_geometry(
     torch.Tensor,
     int,
 ]:
-    """Build crisp half-res LDI wave geometry and upsample cleanly to full resolution."""
+    """Build crisp half-res LDI wave geometry with clip-constant `max_band_m` and color-line 2-px rim."""
     h, w = radial_hr.shape
     device = radial_hr.device
 
     d_hr = radial_hr.to(device=device, dtype=torch.float32)
     disp_hr = torch.where(torch.isinf(d_hr), torch.zeros_like(d_hr), 1.0 / d_hr.clamp_min(0.15))
 
-    # Run horizontal wave propagation at half-res (2880x1440) for crisp silhouette fit & fast GPU speed
     disp_m = F.interpolate(disp_hr[None, None], size=(ldi_h, ldi_w), mode="nearest")[0, 0]
     d_m = torch.where(disp_m <= 1e-4, torch.full_like(disp_m, float("inf")), 1.0 / disp_m.clamp_min(1e-5))
     delta_m = F.interpolate(delta_hr[None, None], size=(ldi_h, ldi_w), mode="bilinear", align_corners=False)[0, 0]
     shift_m = delta_m * (float(ldi_w) / (2.0 * math.pi))
-
-    max_shift = float(shift_m.max().item())
-    max_band_m = max(8, min(48, int(math.ceil(max_shift)) + 6))
 
     bg_disp_l, dist_l_m, bg_disp_r, dist_r_m = _propagate_horizontal_waves_strip(
         disp_m, d_m, shift_m, jump_thr=jump_thr, max_band_px=max_band_m
@@ -222,7 +223,7 @@ def _build_video_ldi_geometry(
     )
     bg_disp_m = torch.where(hole_m, extrap_m, disp_m)
 
-    # Fast 1/4-of-ldi (720x360) 36-step occluder footprint so mirror-fill never samples foreground bodies
+    # Fast 1/4-of-ldi (720x360) 36-step deep foreground interior footprint for Layer-1 safety pinning
     lh, lw = ldi_h // 4, ldi_w // 4
     disp_c = F.interpolate(disp_m[None, None], size=(lh, lw), mode="area")[0, 0]
     hole_c = F.max_pool2d(hole_m.float()[None, None], kernel_size=4, stride=4)[0, 0] > 0.5
@@ -239,40 +240,37 @@ def _build_video_ldi_geometry(
         occ_c = occ_c | grow
         ref_c = torch.where(grow, nb_r, ref_c)
 
-    # Upsample distances & background disparity cleanly to full output resolution (scale distances by w / ldi_w)
     scale_x = float(w) / float(ldi_w)
     hole_hr = F.interpolate(hole_m.float()[None, None], size=(h, w), mode="nearest")[0, 0] > 0.5
     fg_occ_hr = (F.interpolate(occ_c.float()[None, None], size=(h, w), mode="nearest")[0, 0] > 0.5) | hole_hr
 
-    # Keep `inf_dist` sentinel intact when upsampling dist_l / dist_r!
     dist_l_hr = torch.where(
         F.interpolate(has_l.float()[None, None], size=(h, w), mode="nearest")[0, 0] > 0.5,
-        (F.interpolate(dist_l_m.float()[None, None], size=(h, w), mode="nearest")[0, 0] * scale_x).round().to(torch.int32).clamp_min(1),
+        (F.interpolate(dist_l_m.float()[None, None], size=(h, w), mode="nearest")[0, 0] * scale_x)
+        .round()
+        .to(torch.int32)
+        .clamp_min(1),
         torch.full((h, w), inf_dist, device=device, dtype=torch.int32),
     )
     dist_r_hr = torch.where(
         F.interpolate(has_r.float()[None, None], size=(h, w), mode="nearest")[0, 0] > 0.5,
-        (F.interpolate(dist_r_m.float()[None, None], size=(h, w), mode="nearest")[0, 0] * scale_x).round().to(torch.int32).clamp_min(1),
+        (F.interpolate(dist_r_m.float()[None, None], size=(h, w), mode="nearest")[0, 0] * scale_x)
+        .round()
+        .to(torch.int32)
+        .clamp_min(1),
         torch.full((h, w), inf_dist, device=device, dtype=torch.int32),
     )
 
     bg_disp_hr = F.interpolate(bg_disp_m[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0]
 
-    # Exact full-res (±2 px) depth-gated hole alignment:
-    # Because `hole_m` was propagated at half-res (2880x1440), up to 1-2 odd/even foreground
-    # silhouette pixels at full-res (5760x2880) can sit just outside `hole_hr` and leave a
-    # 1-px ghost outline on Layer 1! Expand `hole_hr` horizontally by 2 px STRICTLY onto
-    # foreground pixels (`disp_hr > nb_bg_disp + 0.30 * jump_thr`) so 100% of the full-res
-    # foreground silhouette is cleanly covered on Layer 1 with ZERO ghost dots!
+    # Exact full-res (+-2 px) depth-gated hole alignment onto foreground pixels missed by half-res LDI
     for _ in range(2):
-        # Expand from left-bordered hole pixel into foreground pixel to its left (roll -1 looks right)
         r_hole = torch.roll(hole_hr, shifts=-1, dims=1)
         r_bg = torch.roll(bg_disp_hr, shifts=-1, dims=1)
         r_dl = torch.roll(dist_l_hr, shifts=-1, dims=1)
         r_dr = torch.roll(dist_r_hr, shifts=-1, dims=1)
         grow_l = (~hole_hr) & r_hole & (disp_hr > r_bg + 0.30 * jump_thr)
 
-        # Expand from right-bordered hole pixel into foreground pixel to its right (roll +1 looks left)
         l_hole = torch.roll(hole_hr, shifts=1, dims=1)
         l_bg = torch.roll(bg_disp_hr, shifts=1, dims=1)
         l_dl = torch.roll(dist_l_hr, shifts=1, dims=1)
@@ -284,50 +282,61 @@ def _build_video_ldi_geometry(
         dist_l_hr = torch.where(
             grow_l,
             torch.where(r_dl < inf_dist, (r_dl - 1).clamp_min(1), torch.ones_like(dist_l_hr)),
-            torch.where(
-                grow_r,
-                torch.where(l_dl < inf_dist, l_dl + 1, dist_l_hr),
-                dist_l_hr,
-            ),
+            torch.where(grow_r, torch.where(l_dl < inf_dist, l_dl + 1, dist_l_hr), dist_l_hr),
         )
         dist_r_hr = torch.where(
             grow_r,
             torch.where(l_dr < inf_dist, (l_dr - 1).clamp_min(1), torch.ones_like(dist_r_hr)),
-            torch.where(
-                grow_l,
-                torch.where(r_dr < inf_dist, r_dr + 1, dist_r_hr),
-                dist_r_hr,
-            ),
+            torch.where(grow_l, torch.where(r_dr < inf_dist, r_dr + 1, dist_r_hr), dist_r_hr),
         )
 
     bg_disp_hr = torch.where(hole_hr, torch.minimum(bg_disp_hr, disp_hr), disp_hr)
 
-    # Identify the 4-px outer background-side rim strictly adjacent to horizontal parallax cliffs!
-    # Anti-aliased 50%-FG/50%-BG silhouette pixels (ear tips, hair fringe, jacket edges) often
-    # snap to background depth; hiding this 4-px outer rim on Layer 0 (`alpha=0`) and filling it
-    # with pure mirrored background on Layer 1 erases floating 1-px ghost outlines completely
-    # WITHOUT dilating Layer 0 onto helmets/shoulders and WITHOUT triggering Pass-2 soft fringe!
+    # P1-3 FIX: Color-line gated 2-px outer background rim with thin-structure protection!
+    # Replaces ONLY genuinely mixed foreground/background anti-aliased edge pixels (0.10 < alpha_mix < 0.92),
+    # leaving clean background pixels, narrow gaps, and background poles behind shoulders untouched.
     bg_rim_hr = torch.zeros((h, w), device=device, dtype=torch.bool)
     fill_hole_hr = hole_hr.clone()
     fill_dl = dist_l_hr.clone()
     fill_dr = dist_r_hr.clone()
-    # Exact geometric left/right borders of `hole_hr` (works regardless of upsampled dist values!)
+
     cur_left_edge = hole_hr & (~torch.roll(hole_hr, shifts=1, dims=1))
     cur_right_edge = hole_hr & (~torch.roll(hole_hr, shifts=-1, dims=1))
-    for step_r in (1, 2, 3, 4):
-        # Pixel `step_r` columns to the LEFT of `cur_left_edge` (roll -step_r brings right neighbor here)
+
+    # Thin-structure guard: never cut pixels that are themselves a local disparity peak (e.g., thin pole!)
+    d_l3 = torch.roll(disp_hr, shifts=3, dims=1)
+    d_r3 = torch.roll(disp_hr, shifts=-3, dims=1)
+    is_thin_peak = (disp_hr > d_l3 + 0.35 * jump_thr) & (disp_hr > d_r3 + 0.35 * jump_thr)
+
+    for step_r in (1, 2):
+        # Left rim: pixel `step_r` columns LEFT of left cliff edge (FG is at +step_r+2, clean BG at -6)
         nb_le = torch.roll(cur_left_edge, shifts=-step_r, dims=1)
         nb_d_le = torch.roll(disp_hr, shifts=-step_r, dims=1)
-        rim_l = (~hole_hr) & nb_le & (disp_hr < nb_d_le - 0.30 * jump_thr)
+        cand_l = (~hole_hr) & (~is_thin_peak) & nb_le & (disp_hr < nb_d_le - 0.30 * jump_thr)
 
-        # Pixel `step_r` columns to the RIGHT of `cur_right_edge` (roll +step_r brings left neighbor here)
+        f_l = torch.roll(src_rgb, shifts=-(step_r + 2), dims=2)
+        b_l = torch.roll(src_rgb, shifts=6, dims=2)
+        fb_l = f_l - b_l
+        sep2_l = (fb_l * fb_l).sum(dim=0)
+        alpha_l = ((src_rgb - b_l) * fb_l).sum(dim=0) / sep2_l.clamp_min(1e-6)
+        mixed_l = (sep2_l > 0.0036) & (alpha_l > 0.10) & (alpha_l < 0.92)
+        rim_l = cand_l & mixed_l
+
+        # Right rim: pixel `step_r` columns RIGHT of right cliff edge (FG is at -(step_r+2), clean BG at +6)
         nb_re = torch.roll(cur_right_edge, shifts=step_r, dims=1)
         nb_d_re = torch.roll(disp_hr, shifts=step_r, dims=1)
-        rim_r = (~hole_hr) & nb_re & (disp_hr < nb_d_re - 0.30 * jump_thr)
+        cand_r = (~hole_hr) & (~is_thin_peak) & nb_re & (disp_hr < nb_d_re - 0.30 * jump_thr)
+
+        f_r = torch.roll(src_rgb, shifts=step_r + 2, dims=2)
+        b_r = torch.roll(src_rgb, shifts=-6, dims=2)
+        fb_r = f_r - b_r
+        sep2_r = (fb_r * fb_r).sum(dim=0)
+        alpha_r = ((src_rgb - b_r) * fb_r).sum(dim=0) / sep2_r.clamp_min(1e-6)
+        mixed_r = (sep2_r > 0.0036) & (alpha_r > 0.10) & (alpha_r < 0.92)
+        rim_r = cand_r & mixed_r
 
         bg_rim_hr = bg_rim_hr | rim_l | rim_r
         fill_hole_hr = fill_hole_hr | rim_l | rim_r
-        # Set dist=1 toward the clean background side so `_fill_bg_mirror_1d_hr` paints pure texture!
         fill_dl = torch.where(rim_l, torch.ones_like(fill_dl), fill_dl)
         fill_dr = torch.where(rim_r, torch.ones_like(fill_dr), fill_dr)
 
@@ -349,7 +358,7 @@ def _build_video_ldi_geometry(
 
 
 class VideoStereoRenderer:
-    """Reusable GPU state for crisp, flicker-free, zero-grey-border 3D 360° video rendering."""
+    """Reusable GPU state for crisp, temporally coherent 3D 360° video rendering."""
 
     def __init__(
         self,
@@ -374,22 +383,32 @@ class VideoStereoRenderer:
 
         _, self.phi_hr = erp_angles(self.h, self.w, device=self.device, dtype=torch.float32)
 
-        # Half-res LDI geometry (2880x1440 for 5760x2880) paired with FULL-RES mirror texture fill!
+        # Half-res LDI geometry (2880x1440 for 5760x2880) paired with full-res mirror texture fill
         self.ldi_w = max(512, int(round(self.w * self.vcfg.ldi_scale)) // 16 * 16)
         self.ldi_h = self.ldi_w // 2
+
+        # P1-6 FIX: Clip-constant `max_band_m` derived strictly from comfort ceiling (zero frame-to-frame hole jitter!)
+        max_shift_ldi = (self.comfort_cfg.max_shift_deg / 360.0) * float(self.ldi_w)
+        self.max_band_m = max(8, min(48, int(math.ceil(max_shift_ldi)) + 6))
 
         self._ema_delta_max_deg: float | None = None
         self._ema_alpha = 1.0 - math.exp(-1.0 / max(1.0, self.fps * self.vcfg.comfort_ema_seconds))
         self._prev_disp_lr: torch.Tensor | None = None
         self._prev_rgb_lr: torch.Tensor | None = None
+        self._prev_snap_fg_lr: torch.Tensor | None = None  # [Hd, Wd] float32 in {0, 1} for P1-6 hysteresis
+
+    @property
+    def current_ceiling_deg(self) -> float:
+        return self._ema_delta_max_deg if self._ema_delta_max_deg is not None else self.comfort_cfg.max_shift_deg
 
     def reset(self) -> None:
         self._ema_delta_max_deg = None
         self._prev_disp_lr = None
         self._prev_rgb_lr = None
+        self._prev_snap_fg_lr = None
 
     def _update_comfort_ceiling(self, radial_lr: torch.Tensor) -> ComfortConfig:
-        """Compute smoothly-tracked clip-level auto comfort ceiling without frame-to-frame pumping."""
+        """Compute smoothly-tracked horizon comfort ceiling without floor bias or frame pumping."""
         h_d, w_d = radial_lr.shape
         _, phi_d = erp_angles(h_d, w_d, device=self.device, dtype=torch.float32)
         _, info = compute_auto_comfort_shift(radial_lr, phi_d, config=self.comfort_cfg)
@@ -406,33 +425,38 @@ class VideoStereoRenderer:
             knee_start_deg=self.comfort_cfg.knee_start_deg,
             max_shift_deg=self._ema_delta_max_deg,
             auto_near_percentile=self.comfort_cfg.auto_near_percentile,
+            auto_phi_limit_deg=self.comfort_cfg.auto_phi_limit_deg,
             rho_guard_ratio=self.comfort_cfg.rho_guard_ratio,
             far_taper_start_m=self.comfort_cfg.far_taper_start_m,
             far_infinity_m=self.comfort_cfg.far_infinity_m,
         )
 
     @torch.inference_mode()
-    def _temporal_stabilize_disp(self, disp_lr: torch.Tensor, rgb_lr: torch.Tensor) -> torch.Tensor:
-        """Gentle color-gated temporal EMA on native disparity (locks static edges, zero motion lag)."""
+    def _temporal_stabilize_disp(
+        self, disp_lr: torch.Tensor, rgb_lr: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gentle color-gated temporal EMA on native disparity; also returns `motion_t` in [0, 1]."""
         base_alpha = float(self.vcfg.temporal_disp_ema)
         if (
-            base_alpha >= 0.99
-            or self._prev_disp_lr is None
+            self._prev_disp_lr is None
             or self._prev_rgb_lr is None
             or self._prev_disp_lr.shape != disp_lr.shape
         ):
             self._prev_disp_lr = disp_lr.clone()
             self._prev_rgb_lr = rgb_lr.clone()
-            return disp_lr
+            return disp_lr, torch.ones_like(disp_lr)
 
         col_diff = (rgb_lr - self._prev_rgb_lr).abs().mean(dim=0)
         motion_t = ((col_diff - 0.012) / 0.045).clamp(0.0, 1.0)
-        eff_alpha = base_alpha + (1.0 - base_alpha) * motion_t
-        smoothed = (1.0 - eff_alpha) * self._prev_disp_lr + eff_alpha * disp_lr
+        if base_alpha >= 0.99:
+            smoothed = disp_lr
+        else:
+            eff_alpha = base_alpha + (1.0 - base_alpha) * motion_t
+            smoothed = (1.0 - eff_alpha) * self._prev_disp_lr + eff_alpha * disp_lr
 
         self._prev_disp_lr = smoothed.clone()
         self._prev_rgb_lr = rgb_lr.clone()
-        return smoothed
+        return smoothed, motion_t
 
     @torch.inference_mode()
     def _snap_coarse_to_full(
@@ -440,14 +464,14 @@ class VideoStereoRenderer:
         radial_lr: torch.Tensor,  # [Hd, Wd]
         rgb_hr: torch.Tensor,  # [3, H, W]
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Crisp 3-level original-anchored snapping (1440 -> 2880 -> 3x3 full 5760): ZERO 4x4 LEGO blocks!"""
+        """Crisp 3-level original-anchored snapping (1440 -> 2880 -> 3x3 5760) with temporal label hysteresis."""
         d_lr = radial_lr.to(device=self.device, dtype=torch.float32)
         disp_lr = torch.where(torch.isinf(d_lr), torch.zeros_like(d_lr), 1.0 / d_lr.clamp_min(0.20))
 
         rgb_lr = F.interpolate(
             rgb_hr.unsqueeze(0), size=disp_lr.shape, mode="bilinear", align_corners=False, antialias=True
         ).squeeze(0)
-        disp_lr = self._temporal_stabilize_disp(disp_lr, rgb_lr)
+        disp_lr, motion_t = self._temporal_stabilize_disp(disp_lr, rgb_lr)
 
         if not self.vcfg.snap_edges:
             disp_hr = F.interpolate(disp_lr[None, None], size=(self.h, self.w), mode="bilinear", align_corners=False)[0, 0]
@@ -455,7 +479,7 @@ class VideoStereoRenderer:
             return radial_hr, torch.ones((self.h, self.w), device=self.device, dtype=torch.float32)
 
         cfg = self.snap_cfg
-        # Compute fixed original-anchored ramp eligibility mask ONCE at native depth grid (zero crawl!)
+        # Compute fixed original-anchored ramp eligibility mask ONCE at native depth grid (zero crawl)
         d_max0, d_min0 = _circular_max_min_pool(disp_lr, 3)
         sp0 = d_max0 - d_min0
         is_j0 = (sp0 > cfg.disp_jump_abs) & ((sp0 / (d_max0 + 0.05)) > cfg.disp_jump_rel)
@@ -463,6 +487,15 @@ class VideoStereoRenderer:
         d_max1, d_min1 = _circular_max_min_pool(disp_lr, 1)
         on_cliff1 = (d_max1 - d_min1) > (0.5 * cfg.disp_jump_abs)
         elig_lr = is_j0 & (((rel0 > 0.04) & (rel0 < 0.96)) | on_cliff1)
+
+        # P1-6 FIX: Motion-gated temporal snap-label hysteresis bias (>1 favors prev FG, <1 favors prev BG)
+        hyst = float(self.vcfg.snap_temporal_hysteresis)
+        prev_bias_lr: torch.Tensor | None = None
+        if hyst > 1.01 and self._prev_snap_fg_lr is not None and self._prev_snap_fg_lr.shape == disp_lr.shape:
+            # 1.0 on moving pixels, `hyst` on static prev-FG pixels, `1/hyst` on static prev-BG pixels
+            static_w = 1.0 - motion_t
+            signed_dir = 2.0 * self._prev_snap_fg_lr - 1.0  # +1 for FG, -1 for BG
+            prev_bias_lr = torch.exp(math.log(hyst) * static_w * signed_dir)
 
         # Level 1: 1440x720 (radius=3)
         disp_1, _ = _bimodal_snap_anchored(
@@ -474,9 +507,13 @@ class VideoStereoRenderer:
             disp_jump_rel=cfg.disp_jump_rel,
             color_sigma=cfg.color_sigma,
             strip_h=disp_lr.shape[0],
+            prev_fg_bias=prev_bias_lr,
         )
+        # Update stored binary FG/BG label map at native depth grid for next frame's hysteresis
+        mid0 = 0.5 * (d_max0 + d_min0)
+        self._prev_snap_fg_lr = (disp_1 >= mid0).to(torch.float32)
 
-        # Level 2: half-res 2880x1440 (radius=2) — cuts 4x4 bricks down to 2x2
+        # Level 2: half-res 2880x1440 (radius=2)
         if self.ldi_w > disp_lr.shape[1]:
             elig_2 = F.interpolate(elig_lr.float()[None, None], size=(self.ldi_h, self.ldi_w), mode="nearest")[0, 0] > 0.5
             d_bilin_2 = F.interpolate(disp_1[None, None], size=(self.ldi_h, self.ldi_w), mode="bilinear", align_corners=False)[0, 0]
@@ -485,6 +522,11 @@ class VideoStereoRenderer:
             rgb_2 = F.interpolate(
                 rgb_hr.unsqueeze(0), size=(self.ldi_h, self.ldi_w), mode="bilinear", align_corners=False, antialias=True
             ).squeeze(0)
+            bias_2 = (
+                F.interpolate(prev_bias_lr[None, None], size=(self.ldi_h, self.ldi_w), mode="bilinear", align_corners=False)[0, 0]
+                if prev_bias_lr is not None
+                else None
+            )
             disp_2, _ = _bimodal_snap_anchored(
                 disp_2,
                 _rgb_to_opponent(rgb_2),
@@ -494,15 +536,21 @@ class VideoStereoRenderer:
                 disp_jump_rel=cfg.disp_jump_rel,
                 color_sigma=cfg.color_sigma,
                 strip_h=self.ldi_h,
+                prev_fg_bias=bias_2,
             )
         else:
             disp_2 = disp_1
 
-        # Level 3: FULL 5760x2880 (fast 3x3 radius=1 pass only!) — pixel-exact hair/head silhouettes!
+        # Level 3: full output resolution (fast 3x3 radius=1 pass) for pixel-exact silhouettes
         elig_hr = F.interpolate(elig_lr.float()[None, None], size=(self.h, self.w), mode="nearest")[0, 0] > 0.5
         d_bilin_hr = F.interpolate(disp_2[None, None], size=(self.h, self.w), mode="bilinear", align_corners=False)[0, 0]
         d_near_hr = F.interpolate(disp_2[None, None], size=(self.h, self.w), mode="nearest")[0, 0]
         disp_hr = torch.where(elig_hr, d_near_hr, d_bilin_hr)
+        bias_hr = (
+            F.interpolate(prev_bias_lr[None, None], size=(self.h, self.w), mode="bilinear", align_corners=False)[0, 0]
+            if prev_bias_lr is not None
+            else None
+        )
         disp_hr, _ = _bimodal_snap_anchored(
             disp_hr,
             _rgb_to_opponent(rgb_hr),
@@ -512,12 +560,10 @@ class VideoStereoRenderer:
             disp_jump_rel=cfg.disp_jump_rel,
             color_sigma=cfg.color_sigma,
             strip_h=1440,
+            prev_fg_bias=bias_hr,
         )
 
-        # Pure pixel-exact silhouette (`fg_dilate_px=0`, `feather_px=0`):
-        # - ZERO 1-px dark background rim glued onto bright helmets/shoulders,
-        # - ZERO top-of-head/helmet dotted edge cracks,
-        # - Analytical sub-pixel silhouette AA runs natively inside `render_ods_ldi`!
+        # Pure pixel-exact silhouette (fg_dilate_px=0, feather_px=0): analytical sub-pixel AA runs in render_ods_ldi
         alpha_hr = torch.ones((self.h, self.w), device=self.device, dtype=torch.float32)
         radial_hr = torch.where(disp_hr <= 1e-4, torch.full_like(disp_hr, float("inf")), 1.0 / disp_hr.clamp_min(1e-5))
         return radial_hr, alpha_hr
@@ -528,7 +574,7 @@ class VideoStereoRenderer:
         rgb_hr: torch.Tensor,  # [3, H, W] float32 in [0, 1] on GPU
         radial_lr: torch.Tensor,  # [Hd, Wd] float32 metric radial depth on GPU
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Render one crisp, zero-grey-border stereoscopic Over-Under eye pair `(left_rgb, right_rgb)`."""
+        """Render one crisp, temporally coherent stereoscopic Over-Under eye pair `(left_rgb, right_rgb)`."""
         eff_comfort = self._update_comfort_ceiling(radial_lr)
         radial_hr, alpha_hr = self._snap_coarse_to_full(radial_lr, rgb_hr)
 
@@ -559,13 +605,15 @@ class VideoStereoRenderer:
             fill_dr,
             max_band_hr,
         ) = _build_video_ldi_geometry(
+            rgb_hr,
             radial_hr,
             fg_delta_hr,
             ldi_h=self.ldi_h,
             ldi_w=self.ldi_w,
+            max_band_m=self.max_band_m,
             jump_thr=self.ldi_cfg.disp_jump_thresh,
         )
-        bg_rgb_hr = _fill_bg_mirror_1d_hr(
+        bg_rgb_hr, verified_fill = _fill_bg_mirror_1d_hr(
             rgb_hr,
             fill_hole_hr,
             disp_hr,
@@ -574,9 +622,8 @@ class VideoStereoRenderer:
             fill_dr,
             jump_thr=self.ldi_cfg.disp_jump_thresh,
         )
-        # Hide the 2-px contaminated outer silhouette rim on Layer 0 so Layer 1's pure background
-        # shows through cleanly with ZERO floating 1-px ghost outline!
-        alpha_clean = torch.where(bg_rim_hr, torch.zeros_like(alpha_hr), alpha_hr)
+        # P1-1 Leak C + P1-3: Hide mixed 2-px outer rim on Layer 0 STRICTLY where a verified fill exists!
+        alpha_clean = torch.where(bg_rim_hr & verified_fill, torch.zeros_like(alpha_hr), alpha_hr)
 
         bg_delta_hr = comfort_angular_shift(
             bg_radial_hr,

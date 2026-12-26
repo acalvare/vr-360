@@ -25,6 +25,7 @@ class ComfortConfig:
     knee_start_deg: float = 1.05
     max_shift_deg: float = 1.90
     auto_near_percentile: float = 1.5  # 1st-2nd percentile excluding nadir/sky
+    auto_phi_limit_deg: float | None = None  # None -> pole_fade_end_deg; video uses 40° to exclude floor
     rho_guard_ratio: float = 0.8  # r_eff <= 0.8 * rho prevents asin NaNs near nadir/axis
     far_taper_start_m: float = 30.0  # Smooth C1 fade to 0 starts here
     far_infinity_m: float = 50.0  # Distances >= far_infinity_m clamp strictly to 0 shift

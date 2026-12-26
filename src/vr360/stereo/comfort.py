@@ -60,7 +60,8 @@ def compute_auto_delta_max_rad(
     phi_1d = phi[:, 0] if phi.ndim == 2 else phi
     phi_1d = phi_1d.to(device=d.device, dtype=torch.float32)
 
-    valid_rows = torch.abs(phi_1d) < math.radians(cfg.pole_fade_end_deg)
+    phi_lim = cfg.auto_phi_limit_deg if cfg.auto_phi_limit_deg is not None else cfg.pole_fade_end_deg
+    valid_rows = torch.abs(phi_1d) < math.radians(phi_lim)
     d_band = d[valid_rows]
     phi_band = phi_1d[valid_rows]
 
@@ -210,6 +211,7 @@ def compute_auto_comfort_shift(
         knee_start_deg=cfg.knee_start_deg,
         max_shift_deg=math.degrees(auto_max_rad),
         auto_near_percentile=cfg.auto_near_percentile,
+        auto_phi_limit_deg=cfg.auto_phi_limit_deg,
         rho_guard_ratio=cfg.rho_guard_ratio,
         far_taper_start_m=cfg.far_taper_start_m,
         far_infinity_m=cfg.far_infinity_m,
