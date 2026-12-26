@@ -2,6 +2,8 @@
 
 Converts 360° photos from **Insta360 cameras (X2, X3, X4, X5, X6)** into 3D 360° photos (`*_TB_360.jpg`) ready to view on **Meta Quest 3** (Skybox VR).
 
+**How it works:** Curious how a single flat 360° photo becomes comfortable 3D VR? Read the [2D-to-3D Photo Pipeline Design Doc](docs/photo_pipeline_design.md) for a visual, problem-by-problem walkthrough.
+
 ## Before You Start
 
 - **Export stitched JPGs first:** Export your 360° photos as standard stitched JPGs from **Insta360 Studio** or the Insta360 mobile app. Raw `.insp` files are skipped automatically.
